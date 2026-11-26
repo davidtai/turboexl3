@@ -89,9 +89,9 @@ const ks = sdk.kernel_launch;
 
 const testing = std.testing;
 
-const width: u32 = 1536;
-const experts: u32 = 512;
-const top_k: u32 = 16;
+pub const width: u32 = 1536;
+pub const experts: u32 = 512;
+pub const top_k: u32 = 16;
 const limit: u32 = 10;
 const routed_scale: f32 = 3.998;
 const sigma: f32 = 8;
@@ -164,7 +164,7 @@ fn bfExact(v: f32) f32 {
     return @bitCast(@as(u32, support.bf16Bits(v)) << 16);
 }
 
-fn envList(name: [*:0]const u8, default: []const u32, buf: []u32) []const u32 {
+pub fn envList(name: [*:0]const u8, default: []const u32, buf: []u32) []const u32 {
     const v = std.c.getenv(name) orelse return default;
     var n: usize = 0;
     var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
@@ -211,7 +211,7 @@ test "turboexl3 hy4f: the routed geometry (1536 x 1536, 512 experts, top-16, lim
     }
 }
 
-fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
+pub fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
     const E = ci(b.experts);
     const ht = ci(b.hidden / 16);
     const it = ci(b.inter / 16);
@@ -225,12 +225,12 @@ fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
 
 /// One call's operands: x [rows, width] bf16 values, each row's top-16 distinct experts (row 0 takes the last expert) and
 /// positive bf16-exact weights summing to 3.998 before rounding, as Hy4's router hands them.
-const Call = struct {
+pub const Call = struct {
     x: []f32,
     slots: []u32,
     scores: []f32,
 
-    fn make(a: std.mem.Allocator, rnd: std.Random, rows: u32) !Call {
+    pub fn make(a: std.mem.Allocator, rnd: std.Random, rows: u32) !Call {
         const c: Call = .{ .x = try a.alloc(f32, rows * width), .slots = try a.alloc(u32, rows * top_k), .scores = try a.alloc(f32, rows * top_k) };
         for (c.x) |*v| v.* = bfExact(sigma * rnd.floatNorm(f32));
         for (0..rows) |r| {
@@ -252,7 +252,7 @@ const Call = struct {
         return c;
     }
 
-    fn deinit(c: *Call, a: std.mem.Allocator) void {
+    pub fn deinit(c: *Call, a: std.mem.Allocator) void {
         a.free(c.x);
         a.free(c.slots);
         a.free(c.scores);
@@ -260,7 +260,7 @@ const Call = struct {
 };
 
 /// `root.moeSwiglu` at limit 10 `silu_out` over the call's first `rows` rows, x in `dt`, y as f32 into `out`.
-fn moeRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, dt: mlx.mlx_dtype, out: []f32) !void {
+pub fn moeRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, dt: mlx.mlx_dtype, out: []f32) !void {
     const m = g.mark();
     defer g.resetTo(m);
     const x3 = try g.astype(try g.hostArray(std.mem.sliceAsBytes(c.x[0 .. rows * width]), &.{ 1, ci(rows), ci(width) }, .float32), dt);
@@ -2858,7 +2858,7 @@ fn occRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, o
     try moeRows(g, s, rb, c, rows, .bfloat16, out);
 }
 
-fn wordsApart(x: []const f32, y: []const f32) usize {
+pub fn wordsApart(x: []const f32, y: []const f32) usize {
     var n: usize = 0;
     for (x, y) |u, v| n += @intFromBool(@as(u32, @bitCast(u)) != @as(u32, @bitCast(v)));
     return n;

@@ -73,6 +73,8 @@ pub const linearQRope = hy4f_qrope.linearQRope;
 /// Hy4-flash's pg2 tiles and the host's switch for them: the trunk linears' matmul and finish as one launch, split K
 /// in registers, and the arms' finishes in pg2's launch (models/hy4f/pg2.zig)
 pub const hy4f_pg2 = @import("models/hy4f/pg2.zig");
+/// Hy4-flash's int8 prefill levels (TURBOEXL3_HY4F_PF_INT8): the trunk int8 shapes of each (models/hy4f/int8.zig)
+pub const hy4f_int8 = @import("models/hy4f/int8.zig");
 pub const linearQRopePrepared = hy4f_qrope.linearQRopePrepared;
 /// Hy4-flash's RMSNorms and the next linear's prepare in a linear's prompt finish: o_proj and the dense down with the
 /// post-norm, the shared down with the add and the MLP post-norm, q_a with the q norm and q_b's prepare, kv_a with the
@@ -817,6 +819,7 @@ fn pfOptions() prefill.Options {
     o.size_class = config.get().pf_size_class;
     o.int8 = config.get().pf_int8;
     o.int8_c2 = config.get().pf_int8_c2;
+    o.int8_fault = config.get().pf_int8_fault;
     o.defer_affine = config.get().pf_defer_affine;
     o.occ = config.get().pf_occ;
     o.occ_fault = config.get().pf_occ_fault;
@@ -851,13 +854,17 @@ fn pfOptionsFor(geo: prefill.Geometry) prefill.Options {
     if (o.occ == 0) o.occ_fault = false;
     // the size classes: the 128-row tiles' arrays at their sorted positions (not the compact mixed outputs)
     if (!o.t128 or o.t128_zfit) o.size_class = false;
-    // int8 gate|up and down: beside the 128-row tiles, on the deferred map, the mixed outputs at their sorted positions
-    if (!o.t128 or !o.defer_affine or o.t128_zfit) o.int8 = 0;
-    // the compact mixed outputs' and int8's mids clamp the gate's input only: a silu_out clamp keeps the exact chain
+    // int8 gate|up and down: beside the 128-row tiles, the mixed outputs at their sorted positions; on MUL1 the deferred
+    // map, on MCG its own GEMMs at the one center
+    if (!o.t128 or o.t128_zfit or (geo.dec.codebook == .mul1 and !o.defer_affine) or (geo.dec.codebook == .mcg and o.int8_c2 != 1020)) o.int8 = 0;
+    // the compact mixed outputs' mids clamp the gate's input only; int8's mids the gate's input or after the SiLU (Hy4-flash):
+    // another clamp keeps the exact chain
     if (geo.limit != 0 and geo.clamp != .gate_in) {
         o.t128_zfit = false;
-        o.int8 = 0;
+        if (geo.clamp != .silu_out) o.int8 = 0;
     }
+    // the planted fault: an MCG int8 engine's (tests only)
+    if (o.int8 == 0 or geo.dec.codebook != .mcg) o.int8_fault = false;
     // the fused finish: a row's one slot (top-1), the 128-row tiles (one down launch over both tables), whole 128-column
     // blocks a threadgroup, its staging within 32 KB
     if (geo.topk != 1 or !o.t128 or o.t128_bk128 or o.t128_zfit or o.size_class or o.int8 != 0 or (o.ncb != 2 and o.ncb != 4) or o.wsp != 0 or o.dfinBytes() > 32768) o.dfin = false;
@@ -888,7 +895,7 @@ fn prefillFor(geo: prefill.Geometry) !*prefill.Prefill {
     }
     if (o.int8 != 0 and !pf_i8_logged.get().*) {
         pf_i8_logged.get().* = true;
-        std.debug.print("[turboexl3] prefill int8 engaged: the routed gate|up and down GEMMs on int8 ({s}{s})\n", .{ if (o.int8 == 2) "per-token scales" else "per-block scales", if (o.int8_c2 == 1020) "" else ", weights centered at 509.5" });
+        std.debug.print("[turboexl3] prefill int8 engaged: the routed gate|up and down GEMMs on int8 ({s}{s})\n", .{ if (o.int8 == 2) "per-token scales" else "per-block scales", if (geo.dec.codebook == .mcg) ", MCG weights at one scale" else if (o.int8_c2 == 1020) "" else ", weights centered at 509.5" });
     }
     // the fused finish's own line, at each geometry built with it (a handful a process; the served shape prints none), so
     // the line names what the geometry runs: the top-1 rows path's dfin beside a top-8 geometry's; the launch shapes it
