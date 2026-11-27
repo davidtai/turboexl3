@@ -1,19 +1,26 @@
-//! Hy4-flash (tencent/Hy4-flash; its EXL3 packs, MCG): tests at Hy4's geometry. turboexl3 has no Hy4 entry: the quant
-//! plugin turboexl3_hy4f runs the routed experts on `root.moeSwiglu` at `silu_out` (exllamav3's `act_limit` with SiLU,
-//! min(silu(g), 10) * clamp(u, -10, 10)) and every trunk linear and the head on `root.linear`.
-//! CPU (always): the routed geometry is a decode and prefill geometry at K1 to K4; every trunk shape a dense width.
-//! GPU (TURBOEXL3_GPU=1, else skipped):
+//! Hy4-flash (tencent/Hy4-flash; its EXL3 packs, MCG and MUL1): tests at Hy4's geometry. turboexl3 has no Hy4 entry: the
+//! quant plugin turboexl3_hy4f runs the routed experts on `root.moeSwiglu` at `silu_out` (exllamav3's `act_limit` with
+//! SiLU, min(silu(g), 10) * clamp(u, -10, 10)) and every trunk linear and the head on `root.linear`.
+//! CPU (always): the routed geometry is a decode and prefill geometry at K1 to K4 under both codebooks; every trunk shape a
+//! dense width.
+//! GPU (TURBOEXL3_GPU=1, else skipped): every test once per pack (`packs`; TURBOEXL3_HY4F_CB=mcg or mul1 narrows), a
+//! TURBOEXL3_HY4F_PACK line before each and cb=<codebook> in every line. `mcg` (our 2.25 / 2.08bpw packs): the rates
+//! below (routed K1 to K4, the trunk and the head K6). `mul1` (turboderp's sc_2.00bpw pack): its stored rates, routed K2;
+//! the attention, the latent MoE's projections and the shared expert K6; layer 0's dense MLP and the head K4 (`kOf`).
+//! Under MUL1 the decode GEMVs and the routed GEMMs take the deferred map (the byte sums t, the affine map in the finish).
 //! - routed: 512 experts, hidden = expert width 1536 (the latent MoE between routed_expert_down_proj and
-//!   routed_expert_up_proj), top-16, weights summing to 3.998 (routed_scaling_factor), limit 10 at `silu_out`, K1 to K4
+//!   routed_expert_up_proj), top-16, weights summing to 3.998 (routed_scaling_factor), limit 10 at `silu_out`, the pack's routed K
 //!   (n 16..64; TURBOEXL3_HY4F_N narrows), x ~ N(0, 8^2) in bf16 and f32: `root.moeSwiglu` equals `ref.moeRowClampedAt`
 //!   on every row of decode calls of 1 to 8 rows and on both ends of a 1328-row prefill call, with at least 1% of the
-//!   sampled SiLUs and ups clamped. Red: the same output against the unclamped reference must miss the bar. Lines:
+//!   sampled SiLUs and ups clamped. Red: the same output against the unclamped reference and against the reference
+//!   decoded under the other codebook must each miss the bar. Lines:
 //!   TURBOEXL3_HY4F_MOE, TURBOEXL3_HY4F_MOE_RED.
 //! - dense: `root.linear` at every Hy4 trunk shape and the head at K6 equals `ref.Linear.row` at rows 1, 4, 8, 32, 512
-//!   (the head 1, 4). Red: at kv_a's stored shape (3072 -> 640), the reference decoded as MUL1 must miss the bar.
+//!   (the head 1, 4 and 64). Red: at kv_a's stored shape (3072 -> 640), the reference decoded under the other codebook must
+//!   miss the bar.
 //!   Lines: TURBOEXL3_HY4F_DENSE, TURBOEXL3_HY4F_DENSE_RED.
 //! - routed tiles: form 9 at 4 output tiles from two rows (`Config.decode_bt9` 4) and the x texts (`Config.decode_iop`)
-//!   against the served engine byte for byte at decode rows 1 to 8, K1 to K4; a changed input and the x texts' planted
+//!   against the served engine byte for byte at decode rows 1 to 8, the pack's routed K; a changed input and the x texts' planted
 //!   defect must move words. Lines: TURBOEXL3_HY4F_ROUTED_TILES.
 //! - verify rows: the chain at 2 output tiles (`Config.chain_bt` 2) against the chain byte for byte; the lean chunks on
 //!   the matrix units (`Config.dense_mma`, reorder-class) within the float64 summation bound on their K-slice planes
@@ -21,19 +28,19 @@
 //!   and their words against today's counted. Lines: TURBOEXL3_HY4F_VERIFY_ROWS, TURBOEXL3_HY4F_MMA_BAR,
 //!   TURBOEXL3_HY4F_MMA_RED.
 //! - gatemul: `linearGateMul` (gate.zig, the hy4f model plugin's `gate_fused`) at linear_gate's widths (3072 -> 32
-//!   and 64 heads of 256), K6 MCG, rows 20 (the register path), 33, 1024 and 3584, x bf16 with the product in bf16 and
+//!   and 64 heads of 256), the pack's K, rows 20 (the register path), 33, 1024 and 3584, x bf16 with the product in bf16 and
 //!   x f32 with it in f32: every word the chain's (`root.linear`, MLX's astype to f32, sigmoid, o's transpose, multiply,
 //!   astype). Red: at the sliding width and 1024 rows, o read in the flat order, the sigmoid's exp on the fast path and
 //!   the one-sided sigmoid must each move words. CPU: the decode rows and wrong operands refuse before any engine.
 //!   Lines: TURBOEXL3_HY4F_GATEMUL, TURBOEXL3_HY4F_GATEMUL_RED, then TURBOEXL3_HY4F_GATEMUL_DONE.
 //! - swiglumul: `linearSwigluMul` (swiglu.zig, the hy4f model plugin's `swiglu_fused`) at the shared expert's width
-//!   (3072 -> 1536) and the dense MLP's (3072 -> 13824), K6 MCG, rows 20, 33, 1024 and 3584, x bf16 with h in bf16 and
+//!   (3072 -> 1536) and the dense MLP's (3072 -> 13824), the pack's K, rows 20, 33, 1024 and 3584, x bf16 with h in bf16 and
 //!   x f32 with h in f32: every word the chain's (`root.linear` for the gate and up, MLX's astype to f32, sigmoid,
 //!   multiply, multiply, astype). Red: at the dense width and 1024 rows, the gate and up swapped and the sigmoid's exp on
 //!   the fast path must each move words. CPU: the decode rows and wrong operands refuse before any engine. Lines:
 //!   TURBOEXL3_HY4F_SWIGLUMUL, TURBOEXL3_HY4F_SWIGLUMUL_RED, then TURBOEXL3_HY4F_SWIGLUMUL_DONE.
 //! - qrope: `linearQRope` (qrope.zig, the hy4f model plugin's `qb_rope_fused`) at q_b's widths (1024 -> 32 heads of
-//!   256 at theta 1e7, 64 heads at 1e4; the last 64 dims of each head roped), K6 MCG, rows 33 at positions 0 and 17459,
+//!   256 at theta 1e7, 64 heads at 1e4; the last 64 dims of each head roped), the pack's K, rows 33 at positions 0 and 17459,
 //!   1024 at 2048 and 3584 at 13905, x bf16 and f32: every word the chain's (`root.linear`, MLX's astype to f32, the
 //!   transpose, MLX's fast::rope of the strided slice, traditional, scale 1). Red: at the sliding width and 1024 rows,
 //!   the NeoX pairs and MLX's CPU fallback frequency (exp of the natural log) must each move the rope dims' words and
@@ -52,7 +59,7 @@
 //!   `down_prep_fused`; every name holds finprep, a one-word filter): `linearRms` with the add at the shared down
 //!   (1536 -> 3072), from x and from prepared rows; `linearRmsPrep` at q_a (3072 -> 1024) with q_b's two widths;
 //!   `linearKv` at kv_a's stored width (3072 -> 640, latent 512, rope 64) at both thetas; `linearSwigluPrep` at the
-//!   shared expert's and the dense MLP's widths. K6 MCG, rows 20 to 3584, x bf16 and f32: every word the chain's
+//!   shared expert's and the dense MLP's widths. The pack's K, rows 20 to 3584, x bf16 and f32: every word the chain's
 //!   (`root.linear`, MLX's astype, add, rms_norm, fast::rope, q_b's and the down's own prepare, and those linears
 //!   continued from the prepared rows). Red: at 1024 rows, the add left out, the prepare without its suh, the kv norm
 //!   without its weight and k_pe's CPU fallback frequency must each move words (the kv faults only their own output).
@@ -60,7 +67,7 @@
 //!   so MLX's TF32 setting moves no word. The gate's prep finish (`linearGateMulPrep`) and pg2 from prepared rows
 //!   (`root.linearOnPrepared`, `linearQRopePrepared`) likewise. Lines: TURBOEXL3_HY4F_FINPREP_*(_RED, _DONE).
 //! - prefill occ: the routed prompt GEMMs' occupancy variant (`Config.pf_occ` 1) against the served engine byte for
-//!   byte at 3584, 3125 and 31 rows, K1 to K4; its planted fault must move words. Lines: TURBOEXL3_HY4F_OCC_WORDS,
+//!   byte at 3584, 3125 and 31 rows, the pack's routed K; its planted fault must move words. Lines: TURBOEXL3_HY4F_OCC_WORDS,
 //!   TURBOEXL3_HY4F_OCC_RED.
 const std = @import("std");
 const sdk = @import("sdk");
@@ -72,6 +79,7 @@ const decode = @import("../../core/decode.zig");
 const prefill = @import("../../core/prefill.zig");
 const dense = @import("../../core/dense.zig");
 const ref = @import("../../core/ref.zig");
+const int8_center = @import("../../core/int8_center.zig");
 const root = @import("../../root.zig");
 const ks = sdk.kernel_launch;
 
@@ -83,7 +91,64 @@ const top_k: u32 = 16;
 const limit: u32 = 10;
 const routed_scale: f32 = 3.998;
 const sigma: f32 = 8;
-const dec: format.Decode = .mcg;
+
+/// A pack the GPU tests run at: its codebook and its stored rates (K). `mcg`: our 2.25 / 2.08bpw packs at the rates these
+/// tests always ran (routed K1 to K4, every trunk linear and the head K6). `mul1`: turboderp's sc_2.00bpw pack
+/// (turboderp/Hy4-flash-exl3, its shard headers): routed K2 on every MoE layer; attention q_a, q_b, kv_a, linear_gate,
+/// o_proj, the latent MoE's routed_expert_down / up and the shared expert K6; layer 0's dense MLP and the head K4.
+const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, dense_k: u32, head_k: u32 };
+const packs = [_]Pack{
+    .{ .name = "mcg", .dec = .mcg, .routed_n = &.{ 16, 32, 48, 64 }, .dense_k = 6, .head_k = 6 },
+    .{ .name = "mul1", .dec = .mul1, .routed_n = &.{32}, .dense_k = 4, .head_k = 4 },
+};
+/// The pack a GPU test's body runs at (`eachPack` sets both; the CPU tests read the first pack's)
+var pack: *const Pack = &packs[0];
+var dec: format.Decode = .mcg;
+
+/// The pack's K for a trunk linear in -> out: layer 0's dense MLP (3072 -> 13824, 13824 -> 3072) at `dense_k`, the head
+/// at `head_k`, every other trunk linear K6
+fn kOf(in: u32, out: u32) u32 {
+    if (out == 120832) return pack.head_k;
+    if ((in == 3072 and out == 13824) or (in == 13824 and out == 3072)) return pack.dense_k;
+    return 6;
+}
+
+/// The other codebook (a red check: the reference decoded under it must miss)
+fn otherDec() format.Decode {
+    return .{ .codebook = if (dec.codebook == .mcg) .mul1 else .mcg };
+}
+
+/// A GPU test's body once per pack in `packs` (TURBOEXL3_HY4F_CB narrows: "mcg", "mul1", comma-separated), `pack` and
+/// `dec` set for it and a TURBOEXL3_HY4F_PACK line before it; every pack runs and the first failure is returned (a skip
+/// returns at once). The first pack's again after.
+fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
+    defer {
+        pack = &packs[0];
+        dec = packs[0].dec;
+    }
+    const want = std.c.getenv("TURBOEXL3_HY4F_CB");
+    var first: ?anyerror = null;
+    var ran: usize = 0;
+    for (&packs) |*p| {
+        if (want) |w| {
+            var named = false;
+            var it = std.mem.splitScalar(u8, std.mem.span(w), ',');
+            while (it.next()) |tok| named = named or std.mem.eql(u8, std.mem.trim(u8, tok, " "), p.name);
+            if (!named) continue;
+        }
+        pack = p;
+        dec = p.dec;
+        ran += 1;
+        std.debug.print("TURBOEXL3_HY4F_PACK cb={s} routed_n={any} trunk_K=6 dense_K={d} head_K={d}\n", .{ p.name, p.routed_n, p.dense_k, p.head_k });
+        body() catch |e| {
+            if (e == error.SkipZigTest) return e;
+            std.debug.print("TURBOEXL3_HY4F_PACK cb={s} failed: {s}\n", .{ p.name, @errorName(e) });
+            if (first == null) first = e;
+        };
+    }
+    if (ran == 0) return error.SkipZigTest;
+    if (first) |e| return e;
+}
 /// The decode and prefill chains' bar (clamped_test's): 5e-3 of the reference's rms; bf16 beyond its store's rounding.
 const bar: f64 = 5e-3;
 
@@ -125,17 +190,20 @@ const dense_cases = [_]DenseCase{
     .{ .name = "lm_head", .in = 3072, .out = 120832 },
 };
 
-test "turboexl3 hy4f: the routed geometry (1536 x 1536, 512 experts, top-16, limit 10 silu_out) is a decode and prefill geometry at K1 to K4; every trunk shape is a dense width" {
+test "turboexl3 hy4f: the routed geometry (1536 x 1536, 512 experts, top-16, limit 10 silu_out) is a decode and prefill geometry at K1 to K4 under MCG and MUL1; every trunk shape is a dense width; MUL1 alone takes the deferred map" {
     for (dense_cases) |c| {
         try testing.expect(c.in % 128 == 0 and c.out % 128 == 0 and (c.in / 16) % 4 == 0);
         const k = dense.Dense.ksFor(c.in, c.out);
         try testing.expect(k >= 1 and ((c.in / 16) / 4) % k == 0);
     }
     try testing.expect(format.limitAdmitted(limit, .silu_out));
-    for ([_]u32{ 16, 32, 48, 64 }) |n| {
-        const rate = format.Rate.fromN(n).?;
-        try testing.expect((decode.Geometry{ .hidden = width, .inter = width, .topk = top_k, .rate = rate, .dec = dec, .limit = limit, .clamp = .silu_out }).admitted());
-        try testing.expect((prefill.Geometry{ .hidden = width, .inter = width, .topk = top_k, .experts = experts, .rate = rate, .dec = dec, .limit = limit, .clamp = .silu_out }).admitted());
+    for (packs) |p| {
+        for ([_]u32{ 16, 32, 48, 64 }) |n| {
+            const rate = format.Rate.fromN(n).?;
+            try testing.expect((decode.Geometry{ .hidden = width, .inter = width, .topk = top_k, .rate = rate, .dec = p.dec, .limit = limit, .clamp = .silu_out }).admitted());
+            try testing.expect((prefill.Geometry{ .hidden = width, .inter = width, .topk = top_k, .experts = experts, .rate = rate, .dec = p.dec, .limit = limit, .clamp = .silu_out }).admitted());
+        }
+        try testing.expectEqual(p.dec.codebook == .mul1, dense.Dense.deferFor(p.dec));
     }
 }
 
@@ -213,7 +281,11 @@ fn worstOf(got: []const f32, want: []const f32, sample: []const u32, dt: mlx.mlx
     return .{ .worst = worst, .bad = bad };
 }
 
-test "turboexl3 gpu hy4f moe: root.moeSwiglu at Hy4's routed geometry (1536 x 1536, 512 experts, top-16, MCG K1 to K4, limit 10 silu_out) equals the reference at decode rows 1 to 8 and a 1328-row prefill; the unclamped reference misses (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f moe: root.moeSwiglu at Hy4's routed geometry (1536 x 1536, 512 experts, top-16, MCG K1 to K4 and MUL1 K2, limit 10 silu_out) equals the reference at decode rows 1 to 8 and a 1328-row prefill; the unclamped reference and the other codebook's miss (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuMoe);
+}
+
+fn gpuMoe() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -223,7 +295,7 @@ test "turboexl3 gpu hy4f moe: root.moeSwiglu at Hy4's routed geometry (1536 x 15
     var g = try G.init(a, s);
     defer g.deinit();
     var nbuf: [8]u32 = undefined;
-    const rates = envList("TURBOEXL3_HY4F_N", &.{ 16, 32, 48, 64 }, &nbuf);
+    const rates = envList("TURBOEXL3_HY4F_N", pack.routed_n, &nbuf);
     var failed = false;
     for (rates) |n| {
         defer root.releaseEngines();
@@ -249,10 +321,13 @@ test "turboexl3 gpu hy4f moe: root.moeSwiglu at Hy4's routed geometry (1536 x 15
         defer a.free(want_p);
         const plain0 = try a.alloc(f32, width);
         defer a.free(plain0);
+        const other0 = try a.alloc(f32, width);
+        defer a.free(other0);
         var hits: ref.Hits = .{};
         for (dec_rows) |r| hits = add(hits, try ref.moeRowClampedAt(a, &bank, dec, @floatFromInt(limit), .silu_out, dc.x[r * width ..][0..width], dc.slots[r * top_k ..][0..top_k], dc.scores[r * top_k ..][0..top_k], want_d[r * width ..][0..width]));
         for (pf_rows, 0..) |r, i| hits = add(hits, try ref.moeRowClampedAt(a, &bank, dec, @floatFromInt(limit), .silu_out, pc.x[r * width ..][0..width], pc.slots[r * top_k ..][0..top_k], pc.scores[r * top_k ..][0..top_k], want_p[i * width ..][0..width]));
         _ = try ref.moeRowClampedAt(a, &bank, dec, 0, .silu_out, dc.x[0..width], dc.slots[0..top_k], dc.scores[0..top_k], plain0);
+        _ = try ref.moeRowClampedAt(a, &bank, otherDec(), @floatFromInt(limit), .silu_out, dc.x[0..width], dc.slots[0..top_k], dc.scores[0..top_k], other0);
         const hit = hits.gate * 100 >= hits.total and hits.up * 100 >= hits.total;
         const got = try a.alloc(f32, 1328 * width);
         defer a.free(got);
@@ -262,20 +337,22 @@ test "turboexl3 gpu hy4f moe: root.moeSwiglu at Hy4's routed geometry (1536 x 15
                 try moeRows(&g, s, rb, &dc, rows, dt, got);
                 const e = worstOf(got, want_d, dec_rows[0..rows], dt);
                 const ok = hit and e.bad == 0 and e.worst <= bar;
-                std.debug.print("TURBOEXL3_HY4F_MOE n={d} rows={d} path=decode out={s} worst_vs_ref={e:.3} bar={e:.1} nonfinite={d} silu_clamped={d}/{d} ups_clamped={d}/{d} {s}\n", .{ n, rows, @tagName(dt), e.worst, bar, e.bad, hits.gate, hits.total, hits.up, hits.total, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_MOE cb={s} n={d} rows={d} path=decode out={s} worst_vs_ref={e:.3} bar={e:.1} nonfinite={d} silu_clamped={d}/{d} ups_clamped={d}/{d} {s}\n", .{ pack.name, n, rows, @tagName(dt), e.worst, bar, e.bad, hits.gate, hits.total, hits.up, hits.total, if (ok) "PASS" else "FAIL" });
                 if (!ok) failed = true;
                 if (rows == 8 and dt == .float32) {
-                    // the red check: decode row 0 against the unclamped reference must miss the bar
+                    // the red checks: decode row 0 against the unclamped reference and against the reference decoded
+                    // under the other codebook must each miss the bar
                     const red = worstOf(got, plain0, dec_rows[0..1], dt);
-                    const red_ok = red.worst > bar;
-                    std.debug.print("TURBOEXL3_HY4F_MOE_RED n={d} rows=8 row=0 vs_unclamped={e:.3} bar={e:.1} {s}\n", .{ n, red.worst, bar, if (red_ok) "PASS" else "FAIL" });
+                    const red_cb = worstOf(got, other0, dec_rows[0..1], dt);
+                    const red_ok = red.worst > bar and red_cb.worst > bar;
+                    std.debug.print("TURBOEXL3_HY4F_MOE_RED cb={s} n={d} rows=8 row=0 vs_unclamped={e:.3} vs_{s}_reference={e:.3} bar={e:.1} {s}\n", .{ pack.name, n, red.worst, @tagName(otherDec().codebook), red_cb.worst, bar, if (red_ok) "PASS" else "FAIL" });
                     if (!red_ok) failed = true;
                 }
             }
             try moeRows(&g, s, rb, &pc, 1328, dt, got);
             const e = worstOf(got, want_p, &pf_rows, dt);
             const ok = hit and e.bad == 0 and e.worst <= bar;
-            std.debug.print("TURBOEXL3_HY4F_MOE n={d} rows=1328 path=prefill out={s} worst_vs_ref={e:.3} bar={e:.1} nonfinite={d} {s}\n", .{ n, @tagName(dt), e.worst, bar, e.bad, if (ok) "PASS" else "FAIL" });
+            std.debug.print("TURBOEXL3_HY4F_MOE cb={s} n={d} rows=1328 path=prefill out={s} worst_vs_ref={e:.3} bar={e:.1} nonfinite={d} {s}\n", .{ pack.name, n, @tagName(dt), e.worst, bar, e.bad, if (ok) "PASS" else "FAIL" });
             if (!ok) failed = true;
         }
     }
@@ -286,9 +363,10 @@ fn add(h: ref.Hits, o: ref.Hits) ref.Hits {
     return .{ .gate = h.gate + o.gate, .up = h.up + o.up, .total = h.total + o.total };
 }
 
-/// DEC-ONE (1, 4), the GEMV chain (8), the register path (32), dequantize + matmul (512); the head at decode rows only.
+/// DEC-ONE (1, 4), the GEMV chain (8), the register path (32), dequantize + matmul (512); the head at decode rows and at a
+/// prompt chunk's tail (64 rows: hy4f's `head_tail_rows`, dequantize + matmul).
 const dense_rows = [_]u32{ 1, 4, 8, 32, 512 };
-const head_rows = [_]u32{ 1, 4 };
+const head_rows = [_]u32{ 1, 4, 64 };
 
 /// The rows a case compares: every row up to 8; past that both ends and either side of the middle.
 fn pickRows(rows: u32, buf: *[8]u32) []const u32 {
@@ -313,7 +391,7 @@ fn denseWorst(got: []const f32, want: []const f32, pick: []const u32, out: u32) 
 fn denseCase(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase) !usize {
     var prng = std.Random.DefaultPrng.init(0x4F4FDE ^ (@as(u64, c.in) << 24) ^ c.out);
     const rnd = prng.random();
-    const rate = format.Rate.fromK(6);
+    const rate = format.Rate.fromK(kOf(c.in, c.out));
     var lin = try ref.synthLinear(a, rnd, 1, c.in, c.out, rate, dec);
     defer lin.deinit(a);
     const mark = g.mark();
@@ -342,7 +420,7 @@ fn denseCase(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase) !usiz
         defer a.free(got);
         const x3 = try g.hostArray(std.mem.sliceAsBytes(x), &.{ 1, ci(rows), ci(c.in) }, .float32);
         for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dt| {
-            if (dt == .bfloat16 and rows != 8 and rows != 512) continue;
+            if (dt == .bfloat16 and rows != 8 and rows != 64 and rows != 512) continue;
             const y = try g.adopt(try root.linear(s, try g.astype(x3, dt), trellis, suh, svh, dec));
             try testing.expectEqualSlices(c_int, &.{ 1, ci(rows), ci(c.out) }, mlx.getShape(y));
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
@@ -350,17 +428,17 @@ fn denseCase(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase) !usiz
             const b: f64 = if (dt == .float32) 5e-3 else 2.5e-2;
             const worst = denseWorst(got, want, pick, c.out);
             const ok = worst <= b;
-            std.debug.print("TURBOEXL3_HY4F_DENSE {s} {d}->{d} K6 rows={d} x={s} compared_rows={d} ratio={e:.3} bar={e:.1} {s}\n", .{ c.name, c.in, c.out, rows, @tagName(dt), pick.len, worst, b, if (ok) "PASS" else "FAIL" });
+            std.debug.print("TURBOEXL3_HY4F_DENSE cb={s} {s} {d}->{d} K{d} rows={d} x={s} compared_rows={d} ratio={e:.3} bar={e:.1} {s}\n", .{ pack.name, c.name, c.in, c.out, kOf(c.in, c.out), rows, @tagName(dt), pick.len, worst, b, if (ok) "PASS" else "FAIL" });
             failed += @intFromBool(!ok);
             if (c.out == 640 and rows == 4 and dt == .float32) {
-                // the red check: the same trellis decoded as MUL1 must miss the bar
-                var mul1 = lin;
-                mul1.w = try a.alloc(u16, c.in * c.out);
-                defer a.free(mul1.w);
-                format.reconstructInner(lin.trellis, c.in, c.out, rate, .{ .codebook = .mul1 }, mul1.w);
-                for (pick, 0..) |r, i| mul1.row(0, x[r * c.in ..][0..c.in], transformed, inner, want[i * c.out ..][0..c.out]);
+                // the red check: the same trellis decoded under the other codebook must miss the bar
+                var other = lin;
+                other.w = try a.alloc(u16, c.in * c.out);
+                defer a.free(other.w);
+                format.reconstructInner(lin.trellis, c.in, c.out, rate, otherDec(), other.w);
+                for (pick, 0..) |r, i| other.row(0, x[r * c.in ..][0..c.in], transformed, inner, want[i * c.out ..][0..c.out]);
                 const red = denseWorst(got, want, pick, c.out);
-                std.debug.print("TURBOEXL3_HY4F_DENSE_RED {s} rows=4 vs_mul1_reference={e:.3} bar={e:.1} {s}\n", .{ c.name, red, b, if (red > b) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_DENSE_RED cb={s} {s} rows=4 vs_{s}_reference={e:.3} bar={e:.1} {s}\n", .{ pack.name, c.name, @tagName(otherDec().codebook), red, b, if (red > b) "PASS" else "FAIL" });
                 failed += @intFromBool(red <= b);
             }
         }
@@ -368,7 +446,11 @@ fn denseCase(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase) !usiz
     return failed;
 }
 
-test "turboexl3 gpu hy4f dense: root.linear equals the host reference at every Hy4-flash trunk shape and the head, MCG K6, the pack's I16 trellis words; a MUL1 reference misses (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f dense: root.linear equals the host reference at every Hy4-flash trunk shape and the head, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP and the head), the pack's I16 trellis words; the other codebook's reference misses (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuDense);
+}
+
+fn gpuDense() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -387,7 +469,11 @@ test "turboexl3 gpu hy4f dense: root.linear equals the host reference at every H
 
 const config = @import("../../core/config.zig");
 
-test "turboexl3 gpu hy4f routed tiles: form 9 at 4 output tiles per GEMV threadgroup from two rows (Config.decode_bt9 4) and the x texts (Config.decode_iop) give the served engine's bytes at decode rows 1 to 8, K1 to K4, on spread and on shared routing; a changed input does not, nor does the x texts' planted defect (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f routed tiles: form 9 at 4 output tiles per GEMV threadgroup from two rows (Config.decode_bt9 4) and the x texts (Config.decode_iop) give the served engine's bytes at decode rows 1 to 8, MCG K1 to K4 and MUL1 K2, on spread and on shared routing; a changed input does not, nor does the x texts' planted defect (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuRoutedTiles);
+}
+
+fn gpuRoutedTiles() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -402,7 +488,8 @@ test "turboexl3 gpu hy4f routed tiles: form 9 at 4 output tiles per GEMV threadg
     const Arm = struct { bt9: u8, iop: bool = false };
     const arms = [_]Arm{ .{ .bt9 = 4 }, .{ .bt9 = 4, .iop = true }, .{ .bt9 = 0, .iop = true } };
     var failed: usize = 0;
-    for ([_]u32{ 16, 32, 48, 64 }) |n| {
+    var nbuf: [8]u32 = undefined;
+    for (envList("TURBOEXL3_HY4F_N", pack.routed_n, &nbuf)) |n| {
         defer _ = mlx.mlx_clear_cache();
         const rate = format.Rate.fromN(n).?;
         const mark = g.mark();
@@ -457,7 +544,7 @@ test "turboexl3 gpu hy4f routed tiles: form 9 at 4 output tiles per GEMV threadg
                     var red: usize = 0;
                     for (base[0..width], got[0..width]) |x, y| red += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
                     const ok = diff == 0 and red > 0;
-                    if (!ok or rows == 1 or rows == 6 or rows == 8) std.debug.print("TURBOEXL3_HY4F_ROUTED_TILES n={d} routing={s} bt9={d} iop={d} rows={d} vs_served={d}/{d} red_changed_input={d}/{d} {s}\n", .{ n, if (ci_ == 0) "spread" else "shared", arm.bt9, @intFromBool(arm.iop), rows, diff, rows * width, red, width, if (ok) "PASS" else "FAIL" });
+                    if (!ok or rows == 1 or rows == 6 or rows == 8) std.debug.print("TURBOEXL3_HY4F_ROUTED_TILES cb={s} n={d} routing={s} bt9={d} iop={d} rows={d} vs_served={d}/{d} red_changed_input={d}/{d} {s}\n", .{ pack.name, n, if (ci_ == 0) "spread" else "shared", arm.bt9, @intFromBool(arm.iop), rows, diff, rows * width, red, width, if (ok) "PASS" else "FAIL" });
                     failed += @intFromBool(!ok);
                 }
             }
@@ -484,7 +571,7 @@ test "turboexl3 gpu hy4f routed tiles: form 9 at 4 output tiles per GEMV threadg
             var diff: usize = 0;
             for (base[0 .. rows * width], got[0 .. rows * width]) |x, y| diff += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
             const ok = diff > 0;
-            std.debug.print("TURBOEXL3_HY4F_ROUTED_TILES n={d} routing={s} red_iop rows={d} planted_vs_served={d}/{d} {s}\n", .{ n, if (ci_ == 0) "spread" else "shared", rows, diff, rows * width, if (ok) "PASS" else "FAIL" });
+            std.debug.print("TURBOEXL3_HY4F_ROUTED_TILES cb={s} n={d} routing={s} red_iop rows={d} planted_vs_served={d}/{d} {s}\n", .{ pack.name, n, if (ci_ == 0) "spread" else "shared", rows, diff, rows * width, if (ok) "PASS" else "FAIL" });
             failed += @intFromBool(!ok);
         }
         root.releaseEngines();
@@ -492,7 +579,11 @@ test "turboexl3 gpu hy4f routed tiles: form 9 at 4 output tiles per GEMV threadg
     try testing.expectEqual(@as(usize, 0), failed);
 }
 
-test "turboexl3 gpu hy4f dense verify rows: the chain at 2 output tiles (Config.chain_bt 2) gives the three-launch chain's bytes at every Hy4 trunk shape, K6 at rows 5 to 8 and K4 (the 2.08bpw pack's trunk) at the verify's 6 rows, bf16 and f32 x; a changed input does not; the lean chunks on the matrix units (Config.dense_mma) stay within the f32 summation bound against float64 beside today's chain, a planted lane map, dropped row and doubled K part miss it (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f dense verify rows: the chain at 2 output tiles (Config.chain_bt 2) gives the three-launch chain's bytes at every Hy4 trunk shape, MCG K6 at rows 5 to 8 and K4 (the 2.08bpw pack's trunk) at the verify's 6 rows, MUL1 at the sc_2.00bpw pack's K at rows 5 to 8, bf16 and f32 x; a changed input does not; the lean chunks on the matrix units (Config.dense_mma) stay within the f32 summation bound against float64 beside today's chain, a planted lane map, dropped row and doubled K part miss it (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuVerifyRows);
+}
+
+fn gpuVerifyRows() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -515,17 +606,21 @@ test "turboexl3 gpu hy4f dense verify rows: the chain at 2 output tiles (Config.
         faults[i] = ks.newKernel(f.kernel, &dense.dgemv_in, &dense.gemv_out, comptime dense.dgemvMmaText(f.lane, f.live, f.store), dense.header_mma, true) orelse return error.KernelCreateFailed;
         made = i + 1;
     }
-    // the rates and row counts: K6 (the 2.25bpw pack's trunk) at rows 5 to 8, K4 (the 2.08bpw pack's) at the verify's 6
+    // the rates and row counts. MCG: K6 (the 2.25bpw pack's trunk) at rows 5 to 8, K4 (the 2.08bpw pack's) at the
+    // verify's 6. MUL1: each shape at the sc_2.00bpw pack's K (`kOf`: k 0 here) at rows 5 to 8
     const Rates = struct { k: u32, rows: []const u32 };
-    const rates = [_]Rates{ .{ .k = 6, .rows = &.{ 5, 6, 7, 8 } }, .{ .k = 4, .rows = &.{6} } };
+    const mcg_rates = [_]Rates{ .{ .k = 6, .rows = &.{ 5, 6, 7, 8 } }, .{ .k = 4, .rows = &.{6} } };
+    const mul1_rates = [_]Rates{.{ .k = 0, .rows = &.{ 5, 6, 7, 8 } }};
+    const rates: []const Rates = if (dec.codebook == .mcg) &mcg_rates else &mul1_rates;
     var failed: usize = 0;
     for (rates) |rt| for (dense_cases) |c| {
         if (c.out == 120832) continue;
         defer _ = mlx.mlx_clear_cache();
+        const k = if (rt.k != 0) rt.k else kOf(c.in, c.out);
         // K6's draws as before; K4's its own
-        var prng = std.Random.DefaultPrng.init(0x4F51 ^ (@as(u64, c.in) << 24) ^ c.out ^ (if (rt.k == 6) 0 else @as(u64, rt.k) << 56));
+        var prng = std.Random.DefaultPrng.init(0x4F51 ^ (@as(u64, c.in) << 24) ^ c.out ^ (if (k == 6) 0 else @as(u64, k) << 56));
         const rnd = prng.random();
-        const rate = format.Rate.fromK(rt.k);
+        const rate = format.Rate.fromK(k);
         var lin = try ref.synthLinear(a, rnd, 1, c.in, c.out, rate, dec);
         defer lin.deinit(a);
         const mark = g.mark();
@@ -549,11 +644,11 @@ test "turboexl3 gpu hy4f dense verify rows: the chain at 2 output tiles (Config.
                 const x0 = try g.astype(try g.hostArray(std.mem.sliceAsBytes(x), &.{ ci(rows), ci(c.in) }, .float32), dt);
                 const x1 = try g.astype(try g.hostArray(std.mem.sliceAsBytes(xr), &.{ ci(rows), ci(c.in) }, .float32), dt);
                 const runs = [_]struct { cfg: config.Config, x: mlx.mlx_array }{ .{ .cfg = saved, .x = x0 }, .{ .cfg = tiles2, .x = x0 }, .{ .cfg = tiles2, .x = x1 }, .{ .cfg = mma, .x = x0 } };
-                for (runs, 0..) |r, k| {
+                for (runs, 0..) |r, ri| {
                     root.releaseEngines();
                     try config.configure(r.cfg);
                     const y = try g.adopt(try root.linear(s, r.x, trellis, suh, svh, dec));
-                    _ = try g.hostF32(try g.astype(y, .float32), got[k * n ..][0..n]);
+                    _ = try g.hostF32(try g.astype(y, .float32), got[ri * n ..][0..n]);
                 }
                 var d_t2: usize = 0;
                 var d_red: usize = 0;
@@ -565,16 +660,36 @@ test "turboexl3 gpu hy4f dense verify rows: the chain at 2 output tiles (Config.
                 }
                 // the MMA GEMV is reorder-class: its words against the chain's are counted, not held
                 const ok = d_t2 == 0 and d_red > 0;
-                std.debug.print("TURBOEXL3_HY4F_VERIFY_ROWS {s} in={d} out={d} K={d} rows={d} x={s} chainbt2_vs_chain={d}/{d} red_changed_input={d}/{d} mma_vs_chain={d}/{d} {s}\n", .{ c.name, c.in, c.out, rt.k, rows, @tagName(dt), d_t2, n, d_red, n, d_mma, n, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_VERIFY_ROWS cb={s} {s} in={d} out={d} K={d} rows={d} x={s} chainbt2_vs_chain={d}/{d} red_changed_input={d}/{d} mma_vs_chain={d}/{d} {s}\n", .{ pack.name, c.name, c.in, c.out, k, rows, @tagName(dt), d_t2, n, d_red, n, d_mma, n, if (ok) "PASS" else "FAIL" });
                 failed += @intFromBool(!ok);
                 // the float64 bar on the K-slice planes (the verify's 6 rows in f32 also run the planted faults)
                 const red = rows == 6 and dt == .float32;
-                failed += try mmaBar(a, &g, s, c, rt.k, rows, dt, x0, trellis, suh, saved, mma, if (red) faults[0..] else null);
+                failed += try mmaBar(a, &g, s, c, k, rows, dt, x0, trellis, lin.trellis, suh, saved, mma, if (red) faults[0..] else null);
             }
         }
     };
     root.releaseEngines();
     try testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// MUL1's deferred weights of the 128-column blocks `blocks` (block i at columns i 128 .. i 128 + 127 of `wc`
+/// [in, blocks.len 128]): each codeword's byte sum t (`int8_center.byteSum`), what the GEMVs multiply under the deferred
+/// map, read from the trellis words by `format.unpackTile` and the tile permutation as `format.decodeTile` reads them
+fn deferredT(trellis: []const u16, in: u32, out: u32, rate: format.Rate, blocks: []const u32, wc: []f32) void {
+    const nc = blocks.len * 128;
+    const out_tiles: usize = out / 16;
+    var perm: [format.TILE_VALUES]usize = undefined;
+    format.tensorCorePerm(&perm);
+    var cw: [format.TILE_VALUES]u16 = undefined;
+    for (0..in / 16) |tk| for (blocks, 0..) |b, i| for (0..8) |j| {
+        const tn: usize = @as(usize, b) * 8 + j;
+        const off = (tk * out_tiles + tn) * rate.n;
+        format.unpackTile(trellis[off..][0..rate.n], rate, &cw);
+        for (cw, 0..) |w, p| {
+            const rc = perm[p];
+            wc[(tk * 16 + rc / 16) * nc + i * 128 + j * 16 + rc % 16] = @floatFromInt(int8_center.byteSum(w));
+        }
+    };
 }
 
 /// The planted faults of text_dgemv_mma (`dense.dgemvMmaText` with one served piece replaced): each must miss the bar
@@ -621,7 +736,7 @@ fn barOf(z: []const f32, ksn: u32, rows: u32, out: u32, cols: []const u32, want:
 /// nearest: gamma_{n-1} sum_k |x_k w_k|, gamma_m = m u / (1 - m u), u = 2^-24. Both must hold it; each planted fault in
 /// `faults` (swapped into the Dense's MMA kernel) must miss it. The MMA's rms gap against today's and the planes' words
 /// against today's are printed. Returns the failures.
-fn mmaBar(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase, k: u32, rows: u32, dt: mlx.mlx_dtype, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, today: config.Config, mma: config.Config, faults: ?[]const mlx.mlx_fast_metal_kernel) !usize {
+fn mmaBar(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase, k: u32, rows: u32, dt: mlx.mlx_dtype, x: mlx.mlx_array, trellis: mlx.mlx_array, host_trellis: []const u16, suh: mlx.mlx_array, today: config.Config, mma: config.Config, faults: ?[]const mlx.mlx_fast_metal_kernel) !usize {
     const shape: dense.Shape = .{ .in = c.in, .out = c.out, .rate = format.Rate.fromK(k), .dec = dec, .out_dtype = dt };
     const m = g.mark();
     defer g.resetTo(m);
@@ -646,15 +761,21 @@ fn mmaBar(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase, k: u32, 
     const xl = try a.alloc(f32, rows * c.in);
     defer a.free(xl);
     _ = try g.hostF32(try g.astype(xp, .float32), xl);
-    const W = try g.adopt(try d.decodeTrellis(s, trellis));
+    // the weights the GEMV multiplies at the sampled columns: the dequantize launch's W, or under MUL1's deferred map
+    // (`defer_affine`) each codeword's byte sum t (the finish applies the affine map), from the host's trellis words
     const wc = try a.alloc(f32, c.in * nc);
     defer a.free(wc);
-    const wb = try a.alloc(f32, c.in * 128);
-    defer a.free(wb);
-    for (blocks, 0..) |b, i| {
-        const v = try g.slice(W, &.{ 0, ci(b * 128) }, &.{ ci(c.in), ci(b * 128 + 128) }, &.{ 1, 1 });
-        _ = try g.hostF32(try g.astype(v, .float32), wb);
-        for (0..c.in) |kk| @memcpy(wc[kk * nc + i * 128 ..][0..128], wb[kk * 128 ..][0..128]);
+    if (d.defer_affine) {
+        deferredT(host_trellis, c.in, c.out, format.Rate.fromK(k), &blocks, wc);
+    } else {
+        const W = try g.adopt(try d.decodeTrellis(s, trellis));
+        const wb = try a.alloc(f32, c.in * 128);
+        defer a.free(wb);
+        for (blocks, 0..) |b, i| {
+            const v = try g.slice(W, &.{ 0, ci(b * 128) }, &.{ ci(c.in), ci(b * 128 + 128) }, &.{ 1, 1 });
+            _ = try g.hostF32(try g.astype(v, .float32), wb);
+            for (0..c.in) |kk| @memcpy(wc[kk * nc + i * 128 ..][0..128], wb[kk * 128 ..][0..128]);
+        }
     }
     // the float64 reference and the bound's sums: element kk of a 16-block of a lane-order row sits at slot alayPos16(kk)
     const want = try a.alloc(f64, rows * nc);
@@ -702,7 +823,7 @@ fn mmaBar(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase, k: u32, 
         }
         var ok = cm.mma;
         for (red) |r| ok = ok and r > 1;
-        std.debug.print("TURBOEXL3_HY4F_MMA_RED {s} in={d} out={d} K={d} rows={d} x={s} on_mma={} {s}={e:.3} {s}={e:.3} {s}={e:.3} (each must exceed 1) {s}\n", .{ c.name, c.in, c.out, k, rows, @tagName(dt), cm.mma, mma_red[0].name, red[0], mma_red[1].name, red[1], mma_red[2].name, red[2], if (ok) "PASS" else "FAIL" });
+        std.debug.print("TURBOEXL3_HY4F_MMA_RED cb={s} {s} in={d} out={d} K={d} rows={d} x={s} on_mma={} {s}={e:.3} {s}={e:.3} {s}={e:.3} (each must exceed 1) {s}\n", .{ pack.name, c.name, c.in, c.out, k, rows, @tagName(dt), cm.mma, mma_red[0].name, red[0], mma_red[1].name, red[1], mma_red[2].name, red[2], if (ok) "PASS" else "FAIL" });
         failed += @intFromBool(!ok);
     }
     // today's chain (the engine `d` belonged to is freed here)
@@ -721,7 +842,7 @@ fn mmaBar(a: std.mem.Allocator, g: *G, s: mlx.mlx_stream, c: DenseCase, k: u32, 
     // both within the f32 summation bound (exact products, f32 accumulation; the gaps
     // against today's are printed, rms_vs_today, not held)
     const ok = bm.ratio <= 1 and bt.ratio <= 1;
-    std.debug.print("TURBOEXL3_HY4F_MMA_BAR {s} in={d} out={d} K={d} rows={d} x={s} on_mma={} today_lean={} ks={d} bar=gamma_{d}*sum|p| mma_worst={e:.3} today_worst={e:.3} mma_rel_rms={e:.3} today_rel_rms={e:.3} rms_vs_today={d:.3} z_words_vs_today={d}/{d} {s}\n", .{ c.name, c.in, c.out, k, rows, @tagName(dt), cm.mma, c0.lean, ksn, c.in - 1, bm.ratio, bt.ratio, bm.rel_rms, bt.rel_rms, if (bt.rel_rms > 0) bm.rel_rms / bt.rel_rms else 0, zdiff, nz, if (ok) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_MMA_BAR cb={s} {s} in={d} out={d} K={d} rows={d} x={s} on_mma={} today_lean={} ks={d} bar=gamma_{d}*sum|p| mma_worst={e:.3} today_worst={e:.3} mma_rel_rms={e:.3} today_rel_rms={e:.3} rms_vs_today={d:.3} z_words_vs_today={d}/{d} {s}\n", .{ pack.name, c.name, c.in, c.out, k, rows, @tagName(dt), cm.mma, c0.lean, ksn, c.in - 1, bm.ratio, bt.ratio, bm.rel_rms, bt.rel_rms, if (bt.rel_rms > 0) bm.rel_rms / bt.rel_rms else 0, zdiff, nz, if (ok) "PASS" else "FAIL" });
     failed += @intFromBool(!ok);
     return failed;
 }
@@ -856,7 +977,7 @@ test "turboexl3 hy4f gatemul refusals: decode rows (1 to 16) refuse with Exl3Eng
     try testing.expectEqual(held, root.enginesHeld().dense);
 }
 
-/// linear_gate at the indexed layers (3072 -> 32 heads of 256) and the sliding ones (64 heads), K6 MCG
+/// linear_gate at the indexed layers (3072 -> 32 heads of 256) and the sliding ones (64 heads), at the pack's K
 const GateCase = struct { name: []const u8, heads: u32 };
 const gate_cases = [_]GateCase{ .{ .name = "linear_gate.indexed", .heads = 32 }, .{ .name = "linear_gate.sliding", .heads = 64 } };
 const gate_vh: u32 = 256;
@@ -867,10 +988,10 @@ const gate_rows = [_]u32{ 20, 33, 1024, 3125, 3584 };
 /// the red checks' row count (16.7M words at the sliding width)
 const gate_red_rows: u32 = 1024;
 
-/// A projection [in -> out] of random K6 trellis words as the loader hands them (I16), its svh scaled so the outputs
+/// A projection [in -> out] of random trellis words at the pack's K (`kOf`) as the loader hands them (I16), its svh scaled so the outputs
 /// reach about +-8 (both of the sigmoid's sides, deep into each)
 fn gateProj(a: std.mem.Allocator, g: *G, rnd: std.Random, in: u32, out: u32) !root.Proj {
-    const n: u32 = 96;
+    const n: u32 = 16 * kOf(in, out);
     const t = try a.alloc(u16, (in / 16) * (out / 16) * n);
     defer a.free(t);
     rnd.bytes(std.mem.sliceAsBytes(t));
@@ -932,7 +1053,11 @@ fn gateWords(got: []const f32, want: []const f32) struct { differ: usize, bad: u
     return .{ .differ = d, .bad = bad };
 }
 
-test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words (linear, f32 copy, MLX's sigmoid, o's transpose, multiply, cast) at linear_gate's two widths, MCG K6, rows 20 to 3584, bf16 and f32, with o in its heads layout, as the transposed view of its rows and as the rows (flat), pg2 off and on (another shape tabled; each candidate tile: pg2's GEMM with the gate's finish); planted faults move them in both layouts and in pg2's launch (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words (linear, f32 copy, MLX's sigmoid, o's transpose, multiply, cast) at linear_gate's two widths, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 20 to 3584, bf16 and f32, with o in its heads layout, as the transposed view of its rows and as the rows (flat), pg2 off and on (another shape tabled; each candidate tile: pg2's GEMM with the gate's finish); planted faults move them in both layouts and in pg2's launch (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuGatemul);
+}
+
+fn gpuGatemul() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -981,7 +1106,7 @@ test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words 
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const path = (try root.denseCached(.{ .in = gate_in, .out = out, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rows);
+                const path = (try root.denseCached(.{ .in = gate_in, .out = out, .rate = format.Rate.fromK(kOf(gate_in, out)), .dec = dec, .out_dtype = dt })).pathFor(rows);
                 const ch = try gateChain(&g, s, x, p, o_src, rows, out, dt);
                 // the gate's values on each side of the sigmoid
                 _ = try g.hostF32(ch[1], want);
@@ -1000,7 +1125,7 @@ test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words 
                     const ok = w.differ == 0 and w.bad == 0 and neg > 0 and neg < n;
                     lines += 1;
                     failed += @intFromBool(!ok);
-                    std.debug.print("TURBOEXL3_HY4F_GATEMUL {s} {d}->{d} heads={d} vh={d} K6 rows={d} path={s} o={s} x={s} gated={s} words={d} differing={d} nonfinite={d} gate_negative={d} {s}\n", .{ c.name, gate_in, out, c.heads, gate_vh, rows, @tagName(path), @tagName(arm), @tagName(dt), @tagName(dt), n, w.differ, w.bad, neg, if (ok) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_GATEMUL cb={s} {s} {d}->{d} heads={d} vh={d} K{d} rows={d} path={s} o={s} x={s} gated={s} words={d} differing={d} nonfinite={d} gate_negative={d} {s}\n", .{ pack.name, c.name, gate_in, out, c.heads, gate_vh, kOf(gate_in, out), rows, @tagName(path), @tagName(arm), @tagName(dt), @tagName(dt), n, w.differ, w.bad, neg, if (ok) "PASS" else "FAIL" });
                 }
                 // pg2 on: another shape tabled (the gate's finish stays on), then each candidate tile at this shape
                 // (o flat, the served layout; o in its heads layout at the red checks' tile too)
@@ -1022,7 +1147,7 @@ test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words 
                     pg2_lines += 1;
                     pg2_fused += @intFromBool(fused);
                     failed += @intFromBool(!ok);
-                    std.debug.print("TURBOEXL3_HY4F_GATEMUL_PG2 {s} {d}->{d} rows={d} path={s} o={s} x={s} tile={s} fused={} (want {}) words={d} differing={d} nonfinite={d} {s}\n", .{ c.name, gate_in, out, rows, @tagName(path), @tagName(arm), @tagName(dt), tileName(&tbuf, set), fused, want_fused, n, w.differ, w.bad, if (ok) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_GATEMUL_PG2 cb={s} {s} {d}->{d} rows={d} path={s} o={s} x={s} tile={s} fused={} (want {}) words={d} differing={d} nonfinite={d} {s}\n", .{ pack.name, c.name, gate_in, out, rows, @tagName(path), @tagName(arm), @tagName(dt), tileName(&tbuf, set), fused, want_fused, n, w.differ, w.bad, if (ok) "PASS" else "FAIL" });
                 };
                 if (rows != gate_red_rows or c.heads != 64) continue;
                 // the red checks in each layout: each planted fault's words against the chain's must differ
@@ -1039,7 +1164,7 @@ test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words 
                     const caught = rw.differ > 0;
                     lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_GATEMUL_RED {s} rows={d} o={s} x={s} fault={s} differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(arm), @tagName(dt), @tagName(f), rw.differ, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_GATEMUL_RED cb={s} {s} rows={d} o={s} x={s} fault={s} differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(arm), @tagName(dt), @tagName(f), rw.differ, n, if (caught) "PASS" else "FAIL" });
                 };
                 // the red checks in pg2's launch: each planted fault in its store loop must move the words too
                 for ([_]GateArm{ .heads, .flat }) |arm| for ([_]gate.Fault{ .o_layout, .sig_fast_exp, .sig_one_sided }) |f| {
@@ -1059,12 +1184,12 @@ test "turboexl3 gpu hy4f gatemul pg2arms: linearGateMul gives the chain's words 
                     const caught = rw.differ > 0 and fused;
                     pg2_lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_GATEMUL_PG2_RED {s} rows={d} o={s} x={s} tile={s} fault={s} fused={} differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(arm), @tagName(dt), tileName(&tbuf, pg2_red_set), @tagName(f), fused, rw.differ, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_GATEMUL_PG2_RED cb={s} {s} rows={d} o={s} x={s} tile={s} fault={s} fused={} differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(arm), @tagName(dt), tileName(&tbuf, pg2_red_set), @tagName(f), fused, rw.differ, n, if (caught) "PASS" else "FAIL" });
                 };
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_GATEMUL_DONE lines={d} pg2_lines={d} pg2_fused={d} failed={d} {s}\n", .{ lines, pg2_lines, pg2_fused, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_GATEMUL_DONE cb={s} lines={d} pg2_lines={d} pg2_fused={d} failed={d} {s}\n", .{ pack.name, lines, pg2_lines, pg2_fused, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, gate_cases.len * gate_rows.len * 2 * gate_arms.len + 2 * 3 * 2), lines);
     try testing.expectEqual(@as(usize, gate_cases.len * gate_rows.len * 2 * (pg2_sets.len + 1) + 2 * 3 * 2), pg2_lines);
     try testing.expect(pg2_fused > 0);
@@ -1133,7 +1258,7 @@ test "turboexl3 hy4f swiglumul refusals: decode rows (1 to 16) refuse with Exl3E
     try testing.expectEqual(held, root.enginesHeld().dense);
 }
 
-/// The shared expert's gate and up (3072 -> 1536, 41 layers) and layer 0's dense MLP's (3072 -> 13824), K6 MCG
+/// The shared expert's gate and up (3072 -> 1536, 41 layers) and layer 0's dense MLP's (3072 -> 13824), at the pack's K
 const SwigluCase = struct { name: []const u8, out: u32 };
 const swiglu_cases = [_]SwigluCase{ .{ .name = "shared.gate_up", .out = 1536 }, .{ .name = "dense.gate_up", .out = 13824 } };
 const swiglu_in: u32 = 3072;
@@ -1156,7 +1281,11 @@ fn swigluChain(g: *G, s: mlx.mlx_stream, x: mlx.mlx_array, gp: root.Proj, up: ro
     return .{ try g.astype(try g.mul(sg, uf), hdt), gy, gf };
 }
 
-test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's words (the gate's and up's linear, f32 copies, MLX's sigmoid, two multiplies, cast) at the shared expert's and the dense MLP's widths, MCG K6, rows 20 to 3584, bf16 and f32, pg2 off and on (another shape tabled; each candidate tile: pg2's GEMM with up's SwiGLU finish); planted faults move them, in pg2's launch too (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's words (the gate's and up's linear, f32 copies, MLX's sigmoid, two multiplies, cast) at the shared expert's and the dense MLP's widths, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 20 to 3584, bf16 and f32, pg2 off and on (another shape tabled; each candidate tile: pg2's GEMM with up's SwiGLU finish); planted faults move them, in pg2's launch too (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuSwiglumul);
+}
+
+fn gpuSwiglumul() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -1198,7 +1327,7 @@ test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's wo
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const path = (try root.denseCached(.{ .in = swiglu_in, .out = c.out, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rows);
+                const path = (try root.denseCached(.{ .in = swiglu_in, .out = c.out, .rate = format.Rate.fromK(kOf(swiglu_in, c.out)), .dec = dec, .out_dtype = dt })).pathFor(rows);
                 const ch = try swigluChain(&g, s, x, gp, up, dt);
                 const y = try g.adopt(try swiglu.linearSwigluMul(s, x, up, ch[1], dec, dt));
                 try testing.expectEqualSlices(c_int, &.{ 1, ci(rows), ci(c.out) }, mlx.getShape(y));
@@ -1213,7 +1342,7 @@ test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's wo
                 const ok = w.differ == 0 and w.bad == 0 and neg > 0 and neg < n;
                 lines += 1;
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL {s} {d}->{d} K6 rows={d} path={s} x={s} h={s} words={d} differing={d} nonfinite={d} gate_negative={d} {s}\n", .{ c.name, swiglu_in, c.out, rows, @tagName(path), @tagName(dt), @tagName(dt), n, w.differ, w.bad, neg, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL cb={s} {s} {d}->{d} K{d} rows={d} path={s} x={s} h={s} words={d} differing={d} nonfinite={d} gate_negative={d} {s}\n", .{ pack.name, c.name, swiglu_in, c.out, kOf(swiglu_in, c.out), rows, @tagName(path), @tagName(dt), @tagName(dt), n, w.differ, w.bad, neg, if (ok) "PASS" else "FAIL" });
                 // pg2 on: another shape tabled (up's SwiGLU finish stays on), then each candidate tile at this shape
                 _ = try g.hostF32(try g.astype(ch[0], .float32), want);
                 for (pg2_sets) |set| {
@@ -1232,7 +1361,7 @@ test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's wo
                     pg2_lines += 1;
                     pg2_fused += @intFromBool(fused);
                     failed += @intFromBool(!pok);
-                    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_PG2 {s} {d}->{d} rows={d} path={s} x={s} tile={s} fused={} (want {}) words={d} differing={d} nonfinite={d} {s}\n", .{ c.name, swiglu_in, c.out, rows, @tagName(path), @tagName(dt), tileName(&tbuf, set), fused, want_fused, n, pw.differ, pw.bad, if (pok) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_PG2 cb={s} {s} {d}->{d} rows={d} path={s} x={s} tile={s} fused={} (want {}) words={d} differing={d} nonfinite={d} {s}\n", .{ pack.name, c.name, swiglu_in, c.out, rows, @tagName(path), @tagName(dt), tileName(&tbuf, set), fused, want_fused, n, pw.differ, pw.bad, if (pok) "PASS" else "FAIL" });
                 }
                 if (rows != swiglu_red_rows or c.out != swiglu_red_out) continue;
                 // the red checks: each planted fault's words against the chain's must differ
@@ -1246,7 +1375,7 @@ test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's wo
                     const caught = rw.differ > 0;
                     lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_RED {s} rows={d} x={s} fault={s} differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(dt), @tagName(f), rw.differ, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_RED cb={s} {s} rows={d} x={s} fault={s} differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(dt), @tagName(f), rw.differ, n, if (caught) "PASS" else "FAIL" });
                 }
                 // the red checks in pg2's launch
                 for ([_]swiglu.Fault{ .swapped, .sig_fast_exp }) |f| {
@@ -1263,12 +1392,12 @@ test "turboexl3 gpu hy4f swiglumul pg2arms: linearSwigluMul gives the chain's wo
                     const caught = rw.differ > 0 and fused;
                     pg2_lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_PG2_RED {s} rows={d} x={s} tile={s} fault={s} fused={} differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(dt), tileName(&tbuf, pg2_red_set), @tagName(f), fused, rw.differ, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_PG2_RED cb={s} {s} rows={d} x={s} tile={s} fault={s} fused={} differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(dt), tileName(&tbuf, pg2_red_set), @tagName(f), fused, rw.differ, n, if (caught) "PASS" else "FAIL" });
                 }
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_DONE lines={d} pg2_lines={d} pg2_fused={d} failed={d} {s}\n", .{ lines, pg2_lines, pg2_fused, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_SWIGLUMUL_DONE cb={s} lines={d} pg2_lines={d} pg2_fused={d} failed={d} {s}\n", .{ pack.name, lines, pg2_lines, pg2_fused, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, swiglu_cases.len * swiglu_rows.len * 2 + 2 * 2), lines);
     try testing.expectEqual(@as(usize, swiglu_cases.len * swiglu_rows.len * 2 * pg2_sets.len + 2 * 2), pg2_lines);
     try testing.expect(pg2_fused > 0);
@@ -1342,7 +1471,7 @@ test "turboexl3 hy4f qrope refusals: decode rows (1 to 16) refuse with Exl3Engin
     try testing.expectEqual(held, root.enginesHeld().dense);
 }
 
-/// q_b at the indexed layers (1024 -> 32 heads of 256, theta 1e7) and the sliding ones (64 heads, theta 1e4), K6 MCG,
+/// q_b at the indexed layers (1024 -> 32 heads of 256, theta 1e7) and the sliding ones (64 heads, theta 1e4), at the pack's K,
 /// the last 64 dims of each head roped
 const QropeCase = struct { name: []const u8, heads: u32, theta: f32 };
 const qrope_cases = [_]QropeCase{ .{ .name = "q_b.indexed", .heads = 32, .theta = 1e7 }, .{ .name = "q_b.sliding", .heads = 64, .theta = 1e4 } };
@@ -1389,7 +1518,11 @@ fn qropeWords(got: []const f32, want: []const f32) QropeWords {
     return r;
 }
 
-test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (linear, f32 copy, transpose, MLX's fast::rope of the strided slice) at q_b's two widths and thetas, MCG K6, rows 33 to 3584 at positions 0 to 17459, x bf16 and f32, pg2 off and on (another shape tabled; each candidate tile: pg2's GEMM with q_b's rope finish); planted faults move them, in pg2's launch too (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (linear, f32 copy, transpose, MLX's fast::rope of the strided slice) at q_b's two widths and thetas, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 33 to 3584 at positions 0 to 17459, x bf16 and f32, pg2 off and on (another shape tabled; each candidate tile: pg2's GEMM with q_b's rope finish); planted faults move them, in pg2's launch too (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuQrope);
+}
+
+fn gpuQrope() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -1431,7 +1564,7 @@ test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (lin
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const path = (try root.denseCached(.{ .in = qrope_in, .out = out, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rc.rows);
+                const path = (try root.denseCached(.{ .in = qrope_in, .out = out, .rate = format.Rate.fromK(kOf(qrope_in, out)), .dec = dec, .out_dtype = dt })).pathFor(rc.rows);
                 const ch = try qropeChain(&g, s, x, p, rc.rows, c.heads, c.theta, rc.pos);
                 const y = try g.adopt(try qrope.linearQRope(s, x, p, c.theta, rc.pos, qrope_hd, qrope_rope, dec));
                 try testing.expectEqualSlices(c_int, &.{ 1, ci(rc.rows), ci(out) }, mlx.getShape(y));
@@ -1442,7 +1575,7 @@ test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (lin
                 const ok = w.nope == 0 and w.rope == 0 and w.bad == 0;
                 lines += 1;
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_QROPE {s} {d}->{d} heads={d} hd={d} rope={d} theta={d} K6 rows={d} pos={d} path={s} x={s} words={d} differing_nope={d} differing_rope={d} nonfinite={d} {s}\n", .{ c.name, qrope_in, out, c.heads, qrope_hd, qrope_rope, c.theta, rc.rows, rc.pos, @tagName(path), @tagName(dt), n, w.nope, w.rope, w.bad, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_QROPE cb={s} {s} {d}->{d} heads={d} hd={d} rope={d} theta={d} K{d} rows={d} pos={d} path={s} x={s} words={d} differing_nope={d} differing_rope={d} nonfinite={d} {s}\n", .{ pack.name, c.name, qrope_in, out, c.heads, qrope_hd, qrope_rope, c.theta, kOf(qrope_in, out), rc.rows, rc.pos, @tagName(path), @tagName(dt), n, w.nope, w.rope, w.bad, if (ok) "PASS" else "FAIL" });
                 // pg2 on: another shape tabled (q_b's rope finish stays on), then each candidate tile at this shape
                 for (pg2_sets) |set| {
                     const pm = g.mark();
@@ -1460,7 +1593,7 @@ test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (lin
                     pg2_lines += 1;
                     pg2_fused += @intFromBool(fused);
                     failed += @intFromBool(!pok);
-                    std.debug.print("TURBOEXL3_HY4F_QROPE_PG2 {s} {d}->{d} rows={d} pos={d} path={s} x={s} tile={s} fused={} (want {}) words={d} differing_nope={d} differing_rope={d} nonfinite={d} {s}\n", .{ c.name, qrope_in, out, rc.rows, rc.pos, @tagName(path), @tagName(dt), tileName(&tbuf, set), fused, want_fused, n, pw.nope, pw.rope, pw.bad, if (pok) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_QROPE_PG2 cb={s} {s} {d}->{d} rows={d} pos={d} path={s} x={s} tile={s} fused={} (want {}) words={d} differing_nope={d} differing_rope={d} nonfinite={d} {s}\n", .{ pack.name, c.name, qrope_in, out, rc.rows, rc.pos, @tagName(path), @tagName(dt), tileName(&tbuf, set), fused, want_fused, n, pw.nope, pw.rope, pw.bad, if (pok) "PASS" else "FAIL" });
                 }
                 if (c.heads != 64) continue;
                 if (rc.rows != qrope_red_rows) continue;
@@ -1475,7 +1608,7 @@ test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (lin
                     const caught = rw.rope > 0 and rw.nope == 0;
                     lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_QROPE_RED {s} rows={d} pos={d} x={s} fault={s} differing_rope={d} differing_nope={d}/{d} (want rope > 0, nope 0) {s}\n", .{ c.name, rc.rows, rc.pos, @tagName(dt), @tagName(f), rw.rope, rw.nope, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_QROPE_RED cb={s} {s} rows={d} pos={d} x={s} fault={s} differing_rope={d} differing_nope={d}/{d} (want rope > 0, nope 0) {s}\n", .{ pack.name, c.name, rc.rows, rc.pos, @tagName(dt), @tagName(f), rw.rope, rw.nope, n, if (caught) "PASS" else "FAIL" });
                 }
                 // the red checks in pg2's launch: the rope dims move, no other
                 for ([_]qrope.Fault{ .pair_neox, .freq_ln }) |f| {
@@ -1492,12 +1625,12 @@ test "turboexl3 gpu hy4f qrope pg2arms: linearQRope gives the chain's words (lin
                     const caught = rw.rope > 0 and rw.nope == 0 and fused;
                     pg2_lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_QROPE_PG2_RED {s} rows={d} pos={d} x={s} tile={s} fault={s} fused={} differing_rope={d} differing_nope={d}/{d} (want rope > 0, nope 0) {s}\n", .{ c.name, rc.rows, rc.pos, @tagName(dt), tileName(&tbuf, pg2_red_set), @tagName(f), fused, rw.rope, rw.nope, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_QROPE_PG2_RED cb={s} {s} rows={d} pos={d} x={s} tile={s} fault={s} fused={} differing_rope={d} differing_nope={d}/{d} (want rope > 0, nope 0) {s}\n", .{ pack.name, c.name, rc.rows, rc.pos, @tagName(dt), tileName(&tbuf, pg2_red_set), @tagName(f), fused, rw.rope, rw.nope, n, if (caught) "PASS" else "FAIL" });
                 }
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_QROPE_DONE lines={d} pg2_lines={d} pg2_fused={d} failed={d} {s}\n", .{ lines, pg2_lines, pg2_fused, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_QROPE_DONE cb={s} lines={d} pg2_lines={d} pg2_fused={d} failed={d} {s}\n", .{ pack.name, lines, pg2_lines, pg2_fused, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, qrope_cases.len * qrope_rows.len * 2 + 2 * 2), lines);
     try testing.expectEqual(@as(usize, qrope_cases.len * qrope_rows.len * 2 * pg2_sets.len + 2 * 2), pg2_lines);
     try testing.expect(pg2_fused > 0);
@@ -1529,7 +1662,11 @@ test "turboexl3 hy4f pg2arms texts: each arm's pg2 launch is pg2's GEMM and fini
 /// A plain linear's pg2 settings beside the chain: each of `pg2_sets`, then the served table (`hy4f_pg2.serve`)
 const LinSet = union(enum) { set: Pg2Set, served };
 
-test "turboexl3 gpu hy4f linear pg2arms: root.linear with pg2 on gives the chain's words at every Hy4-flash trunk shape (each candidate tile at bf16, the served table at bf16 and f32), split K in registers at o_proj.sliding and dense.down, MCG K6, rows 33 to 3584; MLX's regular loop and a wrong partition move the split shapes' words (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f linear pg2arms: root.linear with pg2 on gives the chain's words at every Hy4-flash trunk shape (each candidate tile at bf16, the served table at bf16 and f32), split K in registers at o_proj.sliding and dense.down, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 33 to 3584; MLX's regular loop and a wrong partition move the split shapes' words (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuLinearPg2);
+}
+
+fn gpuLinearPg2() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -1571,7 +1708,7 @@ test "turboexl3 gpu hy4f linear pg2arms: root.linear with pg2 on gives the chain
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const d = try root.denseCached(.{ .in = l.k, .out = l.n, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt });
+                const d = try root.denseCached(.{ .in = l.k, .out = l.n, .rate = format.Rate.fromK(kOf(l.k, l.n)), .dec = dec, .out_dtype = dt });
                 const path = d.pathFor(rows);
                 pg2Restore(pg2_saved);
                 const wy = try g.adopt(try root.linear(s, x, p.trellis, p.suh, p.svh, dec));
@@ -1611,7 +1748,7 @@ test "turboexl3 gpu hy4f linear pg2arms: root.linear with pg2 on gives the chain
                     fused_lines += @intFromBool(fused);
                     split_lines += @intFromBool(split);
                     failed += @intFromBool(!ok);
-                    std.debug.print("TURBOEXL3_HY4F_LINEAR_PG2 {s} {d}->{d} K6 rows={d} path={s} x={s} tile={s} split_k={} fused={} (want {}) words={d} differing={d} nonfinite={d} {s}\n", .{ l.name, l.k, l.n, rows, @tagName(path), @tagName(dt), switch (ls) {
+                    std.debug.print("TURBOEXL3_HY4F_LINEAR_PG2 cb={s} {s} {d}->{d} K{d} rows={d} path={s} x={s} tile={s} split_k={} fused={} (want {}) words={d} differing={d} nonfinite={d} {s}\n", .{ pack.name, l.name, l.k, l.n, kOf(l.k, l.n), rows, @tagName(path), @tagName(dt), switch (ls) {
                         .set => |set| tileName(&tbuf, set),
                         .served => "served",
                     }, split, fused, want_fused, n, w.differ, w.bad, if (ok) "PASS" else "FAIL" });
@@ -1640,12 +1777,12 @@ test "turboexl3 gpu hy4f linear pg2arms: root.linear with pg2 on gives the chain
                     const ok = if (is_served) rw.differ == 0 else rw.differ > 0;
                     reds += 1;
                     failed += @intFromBool(!ok);
-                    std.debug.print("TURBOEXL3_HY4F_LINEAR_PG2_RED {s} {d}->{d} rows={d} x={s} plan={s} differing={d}/{d} (want {s}) {s}\n", .{ l.name, l.k, l.n, rows, @tagName(dt), rp.name, rw.differ, n, if (is_served) "none" else "some", if (ok) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_LINEAR_PG2_RED cb={s} {s} {d}->{d} rows={d} x={s} plan={s} differing={d}/{d} (want {s}) {s}\n", .{ pack.name, l.name, l.k, l.n, rows, @tagName(dt), rp.name, rw.differ, n, if (is_served) "none" else "some", if (ok) "PASS" else "FAIL" });
                 }
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_LINEAR_PG2_DONE lines={d} fused={d} split={d} reds={d} failed={d} {s}\n", .{ lines, fused_lines, split_lines, reds, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_LINEAR_PG2_DONE cb={s} lines={d} fused={d} split={d} reds={d} failed={d} {s}\n", .{ pack.name, lines, fused_lines, split_lines, reds, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, hy4f_pg2.trunk.len * rows_list.len * (pg2_sets.len + 2)), lines);
     try testing.expectEqual(@as(usize, 2 * 3), reds);
     try testing.expect(fused_lines > 0 and split_lines > 0);
@@ -1976,7 +2113,7 @@ fn rmsGpu(comptime cases: []const RmsCase, comptime tag: []const u8, seed: u64) 
                 const x = try g.astype(x32, dt);
                 // the other branch's y as the host holds it: the routed experts' up in the activation dtype
                 const addend = try g.astype(a32, dt);
-                const path = (try root.denseCached(.{ .in = c.in, .out = c.out, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rows);
+                const path = (try root.denseCached(.{ .in = c.in, .out = c.out, .rate = format.Rate.fromK(kOf(c.in, c.out)), .dec = dec, .out_dtype = dt })).pathFor(rows);
                 const yf = try projF32(&g, s, x, p);
                 const pre = try g.add(try g.astype(addend, .float32), yf);
                 _ = try g.hostF32(try mlxRms(&g, s, pre, w), want);
@@ -1985,7 +2122,7 @@ fn rmsGpu(comptime cases: []const RmsCase, comptime tag: []const u8, seed: u64) 
                     const ok = d == 0;
                     lines += 1;
                     failed += @intFromBool(!ok);
-                    std.debug.print("TURBOEXL3_HY4F_FINPREP_" ++ tag ++ " {s} {d}->{d} K6 rows={d} path={s} x={s} src={s} words={d} differing={d} {s}\n", .{ c.name, c.in, c.out, rows, @tagName(path), @tagName(dt), @tagName(arm), n, d, if (ok) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_FINPREP_" ++ tag ++ " cb={s} {s} {d}->{d} K{d} rows={d} path={s} x={s} src={s} words={d} differing={d} {s}\n", .{ pack.name, c.name, c.in, c.out, kOf(c.in, c.out), rows, @tagName(path), @tagName(dt), @tagName(arm), n, d, if (ok) "PASS" else "FAIL" });
                 }
                 if (rows != rms_red_rows or dt != .bfloat16) continue;
                 // the red check: the planted fault's words against the chain's must differ
@@ -1997,16 +2134,20 @@ fn rmsGpu(comptime cases: []const RmsCase, comptime tag: []const u8, seed: u64) 
                 const caught = rw.differ > 0;
                 lines += 1;
                 failed += @intFromBool(!caught);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_" ++ tag ++ "_RED {s} rows={d} x={s} fault={s} differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(dt), @tagName(f), rw.differ, n, if (caught) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_" ++ tag ++ "_RED cb={s} {s} rows={d} x={s} fault={s} differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(dt), @tagName(f), rw.differ, n, if (caught) "PASS" else "FAIL" });
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_FINPREP_" ++ tag ++ "_DONE lines={d} failed={d} {s}\n", .{ lines, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_FINPREP_" ++ tag ++ "_DONE cb={s} lines={d} failed={d} {s}\n", .{ pack.name, lines, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, cases.len * (rms_rows.len * 2 * 2 + 1)), lines);
     try testing.expectEqual(@as(usize, 0), failed);
 }
 
-test "turboexl3 gpu hy4f finprep addnorm: linearRms with the add gives the chain's words (linear, f32 copies, MLX's add, rms_norm) at the shared down, MCG K6, rows 20 to 3584, bf16 and f32, from x and from prepared rows; the add left out moves them (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f finprep addnorm: linearRms with the add gives the chain's words (linear, f32 copies, MLX's add, rms_norm) at the shared down, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 20 to 3584, bf16 and f32, from x and from prepared rows; the add left out moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuAddnorm);
+}
+
+fn gpuAddnorm() anyerror!void {
     try rmsGpu(&addnorm_cases, "ADDNORM", 0x4F4F6164);
 }
 
@@ -2029,7 +2170,11 @@ fn qnormQ(g: *G, s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, w: mlx.mlx_a
     return g.adopt(r.q.?);
 }
 
-test "turboexl3 gpu hy4f finprep qnorm: linearRmsPrep gives q_b's own prepared rows of the chain's normed query (linear, f32 copy, MLX's rms_norm, astype, q_b's prepare) and q_resid's words, and q_b from those rows gives its words (linear and the fused rope), at q_a and q_b's two widths, MCG K6, rows 20 to 3584, bf16 and f32; q_b's prepare without its suh moves them (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f finprep qnorm: linearRmsPrep gives q_b's own prepared rows of the chain's normed query (linear, f32 copy, MLX's rms_norm, astype, q_b's prepare) and q_resid's words, and q_b from those rows gives its words (linear and the fused rope), at q_a and q_b's two widths, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 20 to 3584, bf16 and f32; q_b's prepare without its suh moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuQnorm);
+}
+
+fn gpuQnorm() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -2069,7 +2214,7 @@ test "turboexl3 gpu hy4f finprep qnorm: linearRmsPrep gives q_b's own prepared r
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const path = (try root.denseCached(.{ .in = qnorm_in, .out = qnorm_lora, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rows);
+                const path = (try root.denseCached(.{ .in = qnorm_in, .out = qnorm_lora, .rate = format.Rate.fromK(kOf(qnorm_in, qnorm_lora)), .dec = dec, .out_dtype = dt })).pathFor(rows);
                 // the chain: q_resid, its cast, q_b's own prepare of it
                 const q_resid = try mlxRms(&g, s, try projF32(&g, s, x, p), w);
                 const qx = try g.astype(q_resid, dt);
@@ -2091,7 +2236,7 @@ test "turboexl3 gpu hy4f finprep qnorm: linearRmsPrep gives q_b's own prepared r
                 const ok = dxp == 0 and dq == 0 and wl.differ + wl.bad == 0 and wr.differ + wr.bad == 0;
                 lines += 1;
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_QNORM {s} {d}->{d}->{d} K6 rows={d} path={s} x={s} q_resid={s} xp_words={d} xp_differing={d} q_differing={d} q_b_linear_differing={d}/{d} q_b_rope_differing={d}/{d} {s}\n", .{ c.name, qnorm_in, qnorm_lora, out, rows, @tagName(path), @tagName(dt), if (c.want_q) "kept" else "none", n, dxp, dq, wl.differ + wl.bad, nb, wr.differ + wr.bad, nb, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_QNORM cb={s} {s} {d}->{d}->{d} K{d} rows={d} path={s} x={s} q_resid={s} xp_words={d} xp_differing={d} q_differing={d} q_b_linear_differing={d}/{d} q_b_rope_differing={d}/{d} {s}\n", .{ pack.name, c.name, qnorm_in, qnorm_lora, out, kOf(qnorm_in, qnorm_lora), rows, @tagName(path), @tagName(dt), if (c.want_q) "kept" else "none", n, dxp, dq, wl.differ + wl.bad, nb, wr.differ + wr.bad, nb, if (ok) "PASS" else "FAIL" });
                 if (rows != rms_red_rows or dt != .bfloat16) continue;
                 _ = try g.hostF32(try g.astype(xp_want, .float32), want[0..n]);
                 try rms.plant(.prep_no_suh);
@@ -2102,11 +2247,11 @@ test "turboexl3 gpu hy4f finprep qnorm: linearRmsPrep gives q_b's own prepared r
                 const caught = rw.differ > 0;
                 lines += 1;
                 failed += @intFromBool(!caught);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_QNORM_RED {s} rows={d} x={s} fault=prep_no_suh differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(dt), rw.differ, n, if (caught) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_QNORM_RED cb={s} {s} rows={d} x={s} fault=prep_no_suh differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(dt), rw.differ, n, if (caught) "PASS" else "FAIL" });
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_FINPREP_QNORM_DONE lines={d} failed={d} {s}\n", .{ lines, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_FINPREP_QNORM_DONE cb={s} lines={d} failed={d} {s}\n", .{ pack.name, lines, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, qnorm_cases.len * (rms_rows.len * 2 + 1)), lines);
     try testing.expectEqual(@as(usize, 0), failed);
 }
@@ -2126,7 +2271,11 @@ fn kvC(g: *G, s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, w: mlx.mlx_arra
     return g.adopt(r.c_kv);
 }
 
-test "turboexl3 gpu hy4f finprep kvnorm: linearKv gives the chain's c_kv (linear, f32 copy, the latent's slice, MLX's rms_norm) and k_pe (the rope part's slice, MLX's fast::rope) at kv_a's stored width and both thetas, MCG K6, rows 33 to 3584 at positions 0 to 17459, bf16 and f32; the norm without its weight and MLX's CPU fallback frequency move them (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f finprep kvnorm: linearKv gives the chain's c_kv (linear, f32 copy, the latent's slice, MLX's rms_norm) and k_pe (the rope part's slice, MLX's fast::rope) at kv_a's stored width and both thetas, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 33 to 3584 at positions 0 to 17459, bf16 and f32; the norm without its weight and MLX's CPU fallback frequency move them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuKvnorm);
+}
+
+fn gpuKvnorm() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -2166,7 +2315,7 @@ test "turboexl3 gpu hy4f finprep kvnorm: linearKv gives the chain's c_kv (linear
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const path = (try root.denseCached(.{ .in = kv_in, .out = kv_out, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rows);
+                const path = (try root.denseCached(.{ .in = kv_in, .out = kv_out, .rate = format.Rate.fromK(kOf(kv_in, kv_out)), .dec = dec, .out_dtype = dt })).pathFor(rows);
                 // the chain (hy4f's attention): the projection's first lat + rope values, the latent's norm, the rope
                 // part's rope as [1, 1, S, rope]
                 const yf = try projF32(&g, s, x, p);
@@ -2182,7 +2331,7 @@ test "turboexl3 gpu hy4f finprep kvnorm: linearKv gives the chain's c_kv (linear
                 const ok = d == 0 and wp.differ + wp.bad == 0;
                 lines += 1;
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_KVNORM {s} {d}->{d} lat={d} rope={d} theta={d} K6 rows={d} pos={d} path={s} x={s} c_kv_words={d} c_kv_differing={d} k_pe_differing={d}/{d} {s}\n", .{ c.name, kv_in, kv_out, kv_lat, kv_rope, c.theta, rows, rc.pos, @tagName(path), @tagName(dt), n, d, wp.differ + wp.bad, np, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_KVNORM cb={s} {s} {d}->{d} lat={d} rope={d} theta={d} K{d} rows={d} pos={d} path={s} x={s} c_kv_words={d} c_kv_differing={d} k_pe_differing={d}/{d} {s}\n", .{ pack.name, c.name, kv_in, kv_out, kv_lat, kv_rope, c.theta, kOf(kv_in, kv_out), rows, rc.pos, @tagName(path), @tagName(dt), n, d, wp.differ + wp.bad, np, if (ok) "PASS" else "FAIL" });
                 if (rows != qrope_red_rows or dt != .bfloat16) continue;
                 for ([_]rms.Fault{ .kv_no_weight, .kv_freq_ln }) |f| {
                     try rms.plant(f);
@@ -2195,12 +2344,12 @@ test "turboexl3 gpu hy4f finprep kvnorm: linearKv gives the chain's c_kv (linear
                     const caught = if (f == .kv_no_weight) rc_w.differ > 0 and rp_w.differ == 0 else rp_w.differ > 0 and rc_w.differ == 0;
                     lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_FINPREP_KVNORM_RED {s} rows={d} pos={d} x={s} fault={s} c_kv_differing={d}/{d} k_pe_differing={d}/{d} (want the fault's own output > 0, the other 0) {s}\n", .{ c.name, rows, rc.pos, @tagName(dt), @tagName(f), rc_w.differ, n, rp_w.differ, np, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_FINPREP_KVNORM_RED cb={s} {s} rows={d} pos={d} x={s} fault={s} c_kv_differing={d}/{d} k_pe_differing={d}/{d} (want the fault's own output > 0, the other 0) {s}\n", .{ pack.name, c.name, rows, rc.pos, @tagName(dt), @tagName(f), rc_w.differ, n, rp_w.differ, np, if (caught) "PASS" else "FAIL" });
                 }
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_FINPREP_KVNORM_DONE lines={d} failed={d} {s}\n", .{ lines, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_FINPREP_KVNORM_DONE cb={s} lines={d} failed={d} {s}\n", .{ pack.name, lines, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, kv_cases.len * (qrope_rows.len * 2 + 2)), lines);
     try testing.expectEqual(@as(usize, 0), failed);
 }
@@ -2209,7 +2358,11 @@ test "turboexl3 gpu hy4f finprep kvnorm: linearKv gives the chain's c_kv (linear
 /// `down_prep_fused`'s
 const downprep_cases = [_]SwigluCase{ .{ .name = "shared.up_down", .out = 1536 }, .{ .name = "dense.up_down", .out = 13824 } };
 
-test "turboexl3 gpu hy4f finprep downprep: linearSwigluPrep gives the down linear's own prepared rows of linearSwigluMul's h, and the down linear from those rows gives its words, at the shared expert's and the dense MLP's widths, MCG K6, rows 20 to 3584, bf16 and f32; the prepare without its suh moves them (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f finprep downprep: linearSwigluPrep gives the down linear's own prepared rows of linearSwigluMul's h, and the down linear from those rows gives its words, at the shared expert's and the dense MLP's widths, MCG K6 and MUL1 at the sc_2.00bpw pack's K (K4 at the dense MLP), rows 20 to 3584, bf16 and f32; the prepare without its suh moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuDownprep);
+}
+
+fn gpuDownprep() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -2247,7 +2400,7 @@ test "turboexl3 gpu hy4f finprep downprep: linearSwigluPrep gives the down linea
                 const dm = g.mark();
                 defer g.resetTo(dm);
                 const x = try g.astype(x32, dt);
-                const path = (try root.denseCached(.{ .in = swiglu_in, .out = c.out, .rate = format.Rate.fromK(6), .dec = dec, .out_dtype = dt })).pathFor(rows);
+                const path = (try root.denseCached(.{ .in = swiglu_in, .out = c.out, .rate = format.Rate.fromK(kOf(swiglu_in, c.out)), .dec = dec, .out_dtype = dt })).pathFor(rows);
                 const gy = try g.adopt(try root.linear(s, x, gp.trellis, gp.suh, gp.svh, dec));
                 const h = try g.adopt(try swiglu.linearSwigluMul(s, x, up, gy, dec, dt));
                 _ = try g.hostF32(try g.astype(try g.adopt(try root.linearPrep(s, h, down, dec)), .float32), want[0..n]);
@@ -2258,7 +2411,7 @@ test "turboexl3 gpu hy4f finprep downprep: linearSwigluPrep gives the down linea
                 const ok = wx.differ + wx.bad == 0 and wd.differ + wd.bad == 0;
                 lines += 1;
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_DOWNPREP {s} {d}->{d}->{d} K6 rows={d} path={s} x={s} h={s} xp_words={d} xp_differing={d} down_differing={d}/{d} {s}\n", .{ c.name, swiglu_in, c.out, swiglu_in, rows, @tagName(path), @tagName(dt), @tagName(dt), n, wx.differ + wx.bad, wd.differ + wd.bad, nd, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_DOWNPREP cb={s} {s} {d}->{d}->{d} K{d} rows={d} path={s} x={s} h={s} xp_words={d} xp_differing={d} down_differing={d}/{d} {s}\n", .{ pack.name, c.name, swiglu_in, c.out, swiglu_in, kOf(swiglu_in, c.out), rows, @tagName(path), @tagName(dt), @tagName(dt), n, wx.differ + wx.bad, wd.differ + wd.bad, nd, if (ok) "PASS" else "FAIL" });
                 if (rows != swiglu_red_rows or dt != .bfloat16) continue;
                 _ = try g.hostF32(try g.astype(try g.adopt(try root.linearPrep(s, h, down, dec)), .float32), want[0..n]);
                 try rms.plant(.swiglu_no_suh);
@@ -2268,11 +2421,11 @@ test "turboexl3 gpu hy4f finprep downprep: linearSwigluPrep gives the down linea
                 const caught = rw.differ > 0;
                 lines += 1;
                 failed += @intFromBool(!caught);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_DOWNPREP_RED {s} rows={d} x={s} fault=swiglu_no_suh differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(dt), rw.differ, n, if (caught) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_DOWNPREP_RED cb={s} {s} rows={d} x={s} fault=swiglu_no_suh differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(dt), rw.differ, n, if (caught) "PASS" else "FAIL" });
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_FINPREP_DOWNPREP_DONE lines={d} failed={d} {s}\n", .{ lines, failed, if (failed == 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_FINPREP_DOWNPREP_DONE cb={s} lines={d} failed={d} {s}\n", .{ pack.name, lines, failed, if (failed == 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, downprep_cases.len * (swiglu_rows.len * 2 + 1)), lines);
     try testing.expectEqual(@as(usize, 0), failed);
 }
@@ -2344,7 +2497,11 @@ fn pg2Calls() u64 {
     return pgemm.calls.get().*.load(.monotonic);
 }
 
-test "turboexl3 gpu hy4f finprep prepared pg2: root.linearOnPrepared on linear's own prepare gives linear's words and the same pg2 launches (the served table, split K at o_proj.sliding), and linearQRopePrepared runs pg2's launch at q_b's shapes with linearQRope's words, rows 3584, 3125 and 31, bf16 and f32; red: qrope's NeoX pairs in the prepared pg2 launch move the rope words (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f finprep prepared pg2: root.linearOnPrepared on linear's own prepare gives linear's words and the same pg2 launches (the served table, split K at o_proj.sliding), and linearQRopePrepared runs pg2's launch at q_b's shapes with linearQRope's words, rows 3584, 3125 and 31, bf16 and f32, MCG and MUL1; red: qrope's NeoX pairs in the prepared pg2 launch move the rope words (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuPreparedPg2);
+}
+
+fn gpuPreparedPg2() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -2400,7 +2557,7 @@ test "turboexl3 gpu hy4f finprep prepared pg2: root.linearOnPrepared on linear's
                 lines += 1;
                 pg2_lines += @intFromBool(fused_prep > 0);
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2 {s} {d}->{d} K6 rows={d} x={s} pg2={s} pg2_launches_linear={d} pg2_launches_prepared={d} words={d} differing={d} {s}\n", .{ l.name, l.k, l.n, rows, @tagName(dt), @tagName(st), fused_linear, fused_prep, n, w.differ + w.bad, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2 cb={s} {s} {d}->{d} K{d} rows={d} x={s} pg2={s} pg2_launches_linear={d} pg2_launches_prepared={d} words={d} differing={d} {s}\n", .{ pack.name, l.name, l.k, l.n, kOf(l.k, l.n), rows, @tagName(dt), @tagName(st), fused_linear, fused_prep, n, w.differ + w.bad, if (ok) "PASS" else "FAIL" });
             };
         }
     }
@@ -2439,7 +2596,7 @@ test "turboexl3 gpu hy4f finprep prepared pg2: root.linearOnPrepared on linear's
                 lines += 1;
                 pg2_lines += @intFromBool(fused > 0);
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2 {s} 1024->{d} K6 rows={d} x=bfloat16 pg2={s} prepared_pg2_predicate={} pg2_launches_prepared={d} differing_nope={d} differing_rope={d}/{d} {s}\n", .{ c.name, out, rows, @tagName(st), pred, fused, w.nope, w.rope, n, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2 cb={s} {s} 1024->{d} K{d} rows={d} x=bfloat16 pg2={s} prepared_pg2_predicate={} pg2_launches_prepared={d} differing_nope={d} differing_rope={d}/{d} {s}\n", .{ pack.name, c.name, out, kOf(qrope_in, out), rows, @tagName(st), pred, fused, w.nope, w.rope, n, if (ok) "PASS" else "FAIL" });
                 if (st == .served and rows == 3584 and c.heads == 64) {
                     try qrope.plant(.pair_neox);
                     const r0 = pg2Calls();
@@ -2451,19 +2608,23 @@ test "turboexl3 gpu hy4f finprep prepared pg2: root.linearOnPrepared on linear's
                     const caught = rw.rope > 0 and rw.nope == 0 and rf > 0;
                     lines += 1;
                     failed += @intFromBool(!caught);
-                    std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2_RED {s} rows={d} fault=pair_neox pg2_launches={d} differing_rope={d} differing_nope={d}/{d} (want rope > 0, nope 0, pg2 > 0) {s}\n", .{ c.name, rows, rf, rw.rope, rw.nope, n, if (caught) "PASS" else "FAIL" });
+                    std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2_RED cb={s} {s} rows={d} fault=pair_neox pg2_launches={d} differing_rope={d} differing_nope={d}/{d} (want rope > 0, nope 0, pg2 > 0) {s}\n", .{ pack.name, c.name, rows, rf, rw.rope, rw.nope, n, if (caught) "PASS" else "FAIL" });
                 }
                 hy4f_pg2.unserve();
             }
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2_DONE lines={d} pg2_lines={d} failed={d} {s}\n", .{ lines, pg2_lines, failed, if (failed == 0 and pg2_lines > 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_FINPREP_PREPPG2_DONE cb={s} lines={d} pg2_lines={d} failed={d} {s}\n", .{ pack.name, lines, pg2_lines, failed, if (failed == 0 and pg2_lines > 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, 3 * 3 * 2 * 2 + qrope_cases.len * 3 * 2 + 1), lines);
     try testing.expect(pg2_lines > 0);
     try testing.expectEqual(@as(usize, 0), failed);
 }
 
-test "turboexl3 gpu hy4f finprep gateprep: linearGateMulPrep gives o_proj's own prepare of linearGateMulAt's product, and o_proj from it (root.linearOnPrepared) gives o_proj's words on that product, at linear_gate's two widths, o in its rows' layout, rows 3584, 3125 and 31, bf16 and f32, pg2 off and on the served table; red: o_proj's prepare without its suh moves them in the finish's launch and pg2's (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f finprep gateprep: linearGateMulPrep gives o_proj's own prepare of linearGateMulAt's product, and o_proj from it (root.linearOnPrepared) gives o_proj's words on that product, at linear_gate's two widths, o in its rows' layout, rows 3584, 3125 and 31, bf16 and f32, MCG and MUL1, pg2 off and on the served table; red: o_proj's prepare without its suh moves them in the finish's launch and pg2's (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuGateprep);
+}
+
+fn gpuGateprep() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -2525,7 +2686,7 @@ test "turboexl3 gpu hy4f finprep gateprep: linearGateMulPrep gives o_proj's own 
                 lines += 1;
                 pg2_lines += @intFromBool(c1 - c0 + c3 - c2 > 0);
                 failed += @intFromBool(!ok);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_GATEPREP {s} {d}->{d}->{d} K6 rows={d} x={s} pg2={s} gate_pg2_launches={d} o_proj_pg2_launches={d} xp_words={d} xp_differing={d} o_proj_differing={d}/{d} {s}\n", .{ c.name, gate_in, dim, gate_in, rows, @tagName(dt), @tagName(st), c1 - c0, c3 - c2, n, wx.differ + wx.bad, wy.differ + wy.bad, no, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_GATEPREP cb={s} {s} {d}->{d}->{d} K{d} rows={d} x={s} pg2={s} gate_pg2_launches={d} o_proj_pg2_launches={d} xp_words={d} xp_differing={d} o_proj_differing={d}/{d} {s}\n", .{ pack.name, c.name, gate_in, dim, gate_in, kOf(gate_in, dim), rows, @tagName(dt), @tagName(st), c1 - c0, c3 - c2, n, wx.differ + wx.bad, wy.differ + wy.bad, no, if (ok) "PASS" else "FAIL" });
                 if (rows != 3584 or dt != .bfloat16 or c.heads != 64) continue;
                 // the red check in this pg2 state's launch: o_proj's prepare without its suh
                 _ = try g.hostF32(try g.astype(try g.adopt(try root.linearPrep(s, gated, op, dec)), .float32), want[0..n]);
@@ -2540,11 +2701,11 @@ test "turboexl3 gpu hy4f finprep gateprep: linearGateMulPrep gives o_proj's own 
                 const caught = rw.differ > 0 and (st == .off or rf > 0);
                 lines += 1;
                 failed += @intFromBool(!caught);
-                std.debug.print("TURBOEXL3_HY4F_FINPREP_GATEPREP_RED {s} rows={d} pg2={s} fault=prep_no_suh pg2_launches={d} differing={d}/{d} (want > 0) {s}\n", .{ c.name, rows, @tagName(st), rf, rw.differ, n, if (caught) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_FINPREP_GATEPREP_RED cb={s} {s} rows={d} pg2={s} fault=prep_no_suh pg2_launches={d} differing={d}/{d} (want > 0) {s}\n", .{ pack.name, c.name, rows, @tagName(st), rf, rw.differ, n, if (caught) "PASS" else "FAIL" });
             };
         }
     }
-    std.debug.print("TURBOEXL3_HY4F_FINPREP_GATEPREP_DONE lines={d} pg2_lines={d} failed={d} {s}\n", .{ lines, pg2_lines, failed, if (failed == 0 and pg2_lines > 0) "PASS" else "FAIL" });
+    std.debug.print("TURBOEXL3_HY4F_FINPREP_GATEPREP_DONE cb={s} lines={d} pg2_lines={d} failed={d} {s}\n", .{ pack.name, lines, pg2_lines, failed, if (failed == 0 and pg2_lines > 0) "PASS" else "FAIL" });
     try testing.expectEqual(@as(usize, gate_cases.len * 3 * 2 * 2 + 2), lines);
     try testing.expect(pg2_lines > 0);
     try testing.expectEqual(@as(usize, 0), failed);
@@ -2571,7 +2732,11 @@ fn wordsApart(x: []const f32, y: []const f32) usize {
 // 32-bit offsets) on the served engine (`root.moeSwiglu`: bm 64 mixed, the 128-row tiles, alay 2, Hy4's clamp), at a
 // 3,584-row and a 3,125-row prompt chunk and a 31-row tail, K1 to K4, spread routing: the variant gives the served
 // kernels' bytes; its planted fault (`Config.pf_occ_fault`) moves them.
-test "turboexl3 gpu hy4f prefill occ: the routed prompt GEMMs' occupancy variant (Config.pf_occ 1) gives the served engine's bytes at 3584, 3125 and 31 rows, K1 to K4; its planted fault moves them (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f prefill occ: the routed prompt GEMMs' occupancy variant (Config.pf_occ 1) gives the served engine's bytes at 3584, 3125 and 31 rows, MCG K1 to K4 and MUL1 K2; its planted fault moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuOcc);
+}
+
+fn gpuOcc() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -2584,7 +2749,7 @@ test "turboexl3 gpu hy4f prefill occ: the routed prompt GEMMs' occupancy variant
     defer config.configure(saved) catch unreachable;
     var failed: usize = 0;
     var nbuf: [8]u32 = undefined;
-    const rates = envList("TURBOEXL3_HY4F_N", &.{ 16, 32, 48, 64 }, &nbuf);
+    const rates = envList("TURBOEXL3_HY4F_N", pack.routed_n, &nbuf);
     for (rates) |n| {
         defer _ = mlx.mlx_clear_cache();
         const rate = format.Rate.fromN(n) orelse return error.Exl3RateUnsupported;
@@ -2606,11 +2771,11 @@ test "turboexl3 gpu hy4f prefill occ: the routed prompt GEMMs' occupancy variant
             const occ: u8 = 1;
             try occRows(&g, s, rb, &c, rows, occ, false, saved, got);
             const d = wordsApart(got, want);
-            std.debug.print("TURBOEXL3_HY4F_OCC_WORDS n={d} rows={d} occ={d} differing={d}/{d} {s}\n", .{ n, rows, occ, d, got.len, if (d == 0) "PASS" else "FAIL" });
+            std.debug.print("TURBOEXL3_HY4F_OCC_WORDS cb={s} n={d} rows={d} occ={d} differing={d}/{d} {s}\n", .{ pack.name, n, rows, occ, d, got.len, if (d == 0) "PASS" else "FAIL" });
             failed += @intFromBool(d != 0);
             try occRows(&g, s, rb, &c, rows, occ, true, saved, got);
             const r = wordsApart(got, want);
-            std.debug.print("TURBOEXL3_HY4F_OCC_RED n={d} rows={d} occ={d} fault moved={d}/{d} (must be > 0) {s}\n", .{ n, rows, occ, r, got.len, if (r > 0) "PASS" else "FAIL" });
+            std.debug.print("TURBOEXL3_HY4F_OCC_RED cb={s} n={d} rows={d} occ={d} fault moved={d}/{d} (must be > 0) {s}\n", .{ pack.name, n, rows, occ, r, got.len, if (r > 0) "PASS" else "FAIL" });
             failed += @intFromBool(r == 0);
         }
     }
