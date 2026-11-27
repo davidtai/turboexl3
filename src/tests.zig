@@ -71,6 +71,7 @@ comptime {
     _ = @import("models/hy4f/pg2.zig");
     _ = @import("models/hy4f/rms.zig");
     _ = @import("models/hy4f/hy4f_test.zig");
+    _ = @import("models/hy4f/time_test.zig");
     _ = @import("models/glm53f/api.zig");
     _ = @import("models/glm53f/glm53f_test.zig");
     _ = @import("models/glm53f/routed_test.zig");
