@@ -10,8 +10,10 @@
 //!   skipped row-slot's y row 0), at rows 1, 2, 3, 4, 6, 7, 12, 16, 24, 36 and 48
 //!   (TURBOEXL3_BANKED_ROWS), x bf16 and f32, the trellis I16 and U16, the pairs as banked_fold's byte test draws them
 //!   (up to eight row-slots of one id from 6 rows: two leads of four, then of three; skipped row-slots);
-//! - every route from a codeword to t (EXL3_T1V 0 to 4; 3 today's) gives route 3's t and the byte sum's, word for word,
-//!   for all 65536 codeword states read from I16 and from U16 trellis words (a probe kernel per route);
+//! - every route from a codeword to t (EXL3_T1V 0 to 11; 3 today's; 5 to 11 Hy4-flash's routed decode routes,
+//!   `Config.decode_t1v`) gives route 3's t and the byte sum's, word for word, for all 65536 codeword states read from
+//!   I16 and from U16 trellis words (a probe kernel per route); red: EXL3_T1V_RED (route 3's t plus 1 at odd codewords)
+//!   differs from the byte sum at exactly the 32768 odd states;
 //! With TURBOEXL3_BANKED_ILP_TIME=1 a further test times the whole banked call at a verify's 36 pairs (34 hits by the
 //! recorded p10 / median / p90 profiles, 2 misses skipped), K3 and K2, x bf16, trellis I16, on banks of 48, 16 and 8
 //! experts: per variant v the call with both GEMVs at v, with the gate|up GEMV alone at v and with the down GEMV alone at
@@ -19,7 +21,7 @@
 //! k's y), its time a call; 2 warm then 9 timed rounds, the arms interleaved with a rotated start. With
 //! TURBOEXL3_BANKED_ILP_M3=1 the timed calls run on hw4b's texts (`banked_m3`: variant 0 is g4m3, every variant on it).
 //! TURBOEXL3_BANKED_ILP_ONLY_TIME skips the byte test (a window's timing run, after its cool gate).
-//! Lines: TURBOEXL3_BANKED_ILP_BYTES, TURBOEXL3_BANKED_ILP_T, TURBOEXL3_BANKED_ILP_TIME.
+//! Lines: TURBOEXL3_BANKED_ILP_BYTES, TURBOEXL3_BANKED_ILP_T, TURBOEXL3_BANKED_ILP_T_RED, TURBOEXL3_BANKED_ILP_TIME.
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
@@ -301,7 +303,7 @@ test "turboexl3 gpu banked ilp: every grouped GEMV variant's gate|up outputs and
 }
 
 /// The routes from a MUL1 codeword to t (EXL3_T1V; 3 today's), each probed alone on every codeword state.
-const t_routes = [_]u8{ 0, 1, 2, 3, 4 };
+const t_routes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 const t_dtypes = [_][]const u8{ "i16", "u16" };
 /// The probe: thread i reads codeword state i from the code array's memory as the GEMVs read a trellis (its words as
 /// uint, halfword i & 1 of word i >> 1) and writes exl3_mul1_t of it, under one route's define.
@@ -318,6 +320,9 @@ const t_probe_headers = blk: {
     for (t_routes, 0..) |r, i| h[i] = std.fmt.comptimePrint("#define EXL3_T1V {d}\n", .{r}) ++ decode.header;
     break :blk h;
 };
+/// The red probe (decode.t1v_red before route 3's header): t + 1 at every odd codeword
+const t_probe_red_header: [:0]const u8 = decode.t1v_red ++ decode.header;
+const t_probe_red_names = [t_dtypes.len][:0]const u8{ "turboexl3_t1v_probe_red_i16", "turboexl3_t1v_probe_red_u16" };
 const t_probe_names = blk: {
     var n: [t_routes.len][t_dtypes.len][:0]const u8 = undefined;
     for (t_routes, 0..) |r, i| {
@@ -364,7 +369,7 @@ test "turboexl3 gpu banked ilp t routes: every EXL3_T1V route gives today's rout
     var failed = false;
     for (t_dtypes, 0..) |dt, j| {
         // today's route first (route 3), then every route against it and against the reference
-        const order = [_]usize{ 3, 0, 1, 2, 4 };
+        const order = [_]usize{ 3, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11 };
         for (order) |ri| {
             const r = t_routes[ri];
             const k = ks.newKernel(t_probe_names[ri][j].ptr, &.{"code"}, &.{"t"}, t_probe_body.ptr, t_probe_headers[ri].ptr, true) orelse return error.KernelCreateFailed;
@@ -383,6 +388,21 @@ test "turboexl3 gpu banked ilp t routes: every EXL3_T1V route gives today's rout
             const ok = d_today == 0 and d_ref == 0;
             if (!ok) failed = true;
             std.debug.print("TURBOEXL3_BANKED_ILP_T route={d} trellis={s} states={d} differing_vs_route3={d} differing_vs_bytesum={d} {s}\n", .{ r, dt, v.len, d_today, d_ref, if (ok) "OK" else "FAIL" });
+        }
+        // red: route 3's t plus 1 at every odd codeword (decode.t1v_red) must differ from the byte sum at every odd state
+        {
+            const k = ks.newKernel(t_probe_red_names[j].ptr, &.{"code"}, &.{"t"}, t_probe_body.ptr, t_probe_red_header.ptr, true) orelse return error.KernelCreateFailed;
+            defer decode.freeKernel(k);
+            var out: [1]mlx.mlx_array = undefined;
+            try ks.applyConfig(k, cfg, &.{arr[j]}, &out, s);
+            const o = try g.adopt(out[0]);
+            try g.evalAll(&.{o});
+            const v = try g.hostF32(o, got);
+            var d_ref: usize = 0;
+            for (v, ref_t) |x, z| d_ref += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(z)));
+            const ok = d_ref == n_states / 2;
+            if (!ok) failed = true;
+            std.debug.print("TURBOEXL3_BANKED_ILP_T_RED route=3+red trellis={s} states={d} differing_vs_bytesum={d} want={d} {s}\n", .{ dt, v.len, d_ref, n_states / 2, if (ok) "PASS" else "FAIL" });
         }
     }
     try testing.expect(!failed);

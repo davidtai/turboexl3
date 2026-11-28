@@ -22,6 +22,9 @@
 //! - routed tiles: form 9 at 4 output tiles from two rows (`Config.decode_bt9` 4) and the x texts (`Config.decode_iop`)
 //!   against the served engine byte for byte at decode rows 1 to 8, the pack's routed K; a changed input and the x texts' planted
 //!   defect must move words. Lines: TURBOEXL3_HY4F_ROUTED_TILES.
+//! - routed t routes (MUL1 only): under the served form 9 and x texts, every t route (`Config.decode_t1v`) against the
+//!   served engine byte for byte at decode rows 1 to 8 (spread and shared routing) and a 3584-row prefill call; EXL3_T1V_RED
+//!   in gu8, gu3x and down3x, one at a time, must move words. Lines: TURBOEXL3_HY4F_ROUTED_T1V, TURBOEXL3_HY4F_ROUTED_T1V_RED.
 //! - verify rows: the chain at 2 output tiles (`Config.chain_bt` 2) against the chain byte for byte; the lean chunks on
 //!   the matrix units (`Config.dense_mma`, reorder-class) within the float64 summation bound on their K-slice planes
 //!   beside today's chain (its rms gap against today's printed), three planted faults past the bound (the red checks),
@@ -572,6 +575,138 @@ fn gpuRoutedTiles() anyerror!void {
             for (base[0 .. rows * width], got[0 .. rows * width]) |x, y| diff += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
             const ok = diff > 0;
             std.debug.print("TURBOEXL3_HY4F_ROUTED_TILES cb={s} n={d} routing={s} red_iop rows={d} planted_vs_served={d}/{d} {s}\n", .{ pack.name, n, if (ci_ == 0) "spread" else "shared", rows, diff, rows * width, if (ok) "PASS" else "FAIL" });
+            failed += @intFromBool(!ok);
+        }
+        root.releaseEngines();
+    }
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "turboexl3 gpu hy4f routed t routes: under the served form 9 (Config.decode_bt9 4, the x texts), every MUL1 t route (Config.decode_t1v 0 to 11) gives the served engine's bytes at decode rows 1 to 8 on spread and on shared routing and at a 3584-row prefill call; route 3's t plus 1 at odd codewords (EXL3_T1V_RED) in gu8, in the gate|up GEMV and in the down GEMV each moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuRoutedT1v);
+}
+
+fn gpuRoutedT1v() anyerror!void {
+    _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
+    if (dec.codebook != .mul1) {
+        std.debug.print("TURBOEXL3_HY4F_ROUTED_T1V cb={s} not run: MCG decodes no byte sum (the route is MUL1's alone)\n", .{pack.name});
+        return;
+    }
+    root.releaseEngines();
+    defer root.releaseEngines();
+    const s = mlx.mlx_default_gpu_stream_new();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const a = std.heap.page_allocator;
+    var g = try G.init(a, s);
+    defer g.deinit();
+    const saved = config.get().*;
+    defer config.configure(saved) catch unreachable;
+    var served = saved;
+    served.decode_bt9 = 4;
+    served.decode_iop = true;
+    var failed: usize = 0;
+    var nbuf: [8]u32 = undefined;
+    const pf_rows: u32 = 3584;
+    for (envList("TURBOEXL3_HY4F_N", pack.routed_n, &nbuf)) |n| {
+        defer _ = mlx.mlx_clear_cache();
+        const rate = format.Rate.fromN(n).?;
+        const mark = g.mark();
+        defer g.resetTo(mark);
+        var prng = std.Random.DefaultPrng.init(0x7171 ^ @as(u64, n));
+        const rnd = prng.random();
+        var bank = try ref.synthBank(a, rnd, experts, width, width, rate);
+        defer bank.deinit(a);
+        const rb = try rootBank(&g, &bank);
+        // spread routing (each row 16 distinct experts of 512) and shared (16 distinct of a pool of 20: two-member leads)
+        var spread = try Call.make(a, rnd, 8);
+        defer spread.deinit(a);
+        var shared = try Call.make(a, rnd, 8);
+        defer shared.deinit(a);
+        for (0..8) |r| {
+            const sl = shared.slots[r * top_k ..][0..top_k];
+            for (sl, 0..) |*e, i| {
+                while (true) {
+                    e.* = 100 + rnd.uintLessThan(u32, 20);
+                    if (std.mem.indexOfScalar(u32, sl[0..i], e.*) == null) break;
+                }
+            }
+        }
+        var pc = try Call.make(a, rnd, pf_rows);
+        defer pc.deinit(a);
+        const calls = [_]*const Call{ &spread, &shared };
+        // the served engine's outputs: [routing][rows - 1] over 8 rows, and the prefill call's
+        const base = try a.alloc(f32, 2 * 8 * 8 * width);
+        defer a.free(base);
+        const base_pf = try a.alloc(f32, pf_rows * width);
+        defer a.free(base_pf);
+        const got = try a.alloc(f32, pf_rows * width);
+        defer a.free(got);
+        try config.configure(served);
+        root.releaseEngines();
+        for (calls, 0..) |call, c_i| for (1..9) |rows_u| try moeRows(&g, s, rb, call, @intCast(rows_u), .bfloat16, base[((c_i * 8) + rows_u - 1) * 8 * width ..][0 .. 8 * width]);
+        try moeRows(&g, s, rb, &pc, pf_rows, .bfloat16, base_pf);
+        for (0..config.decode_t1v_routes) |v| {
+            var cfg = served;
+            cfg.decode_t1v = @as(u8, @intCast(v));
+            try config.configure(cfg);
+            root.releaseEngines();
+            var diff: usize = 0;
+            var words: usize = 0;
+            for (calls, 0..) |call, c_i| for (1..9) |rows_u| {
+                const rows: u32 = @intCast(rows_u);
+                try moeRows(&g, s, rb, call, rows, .bfloat16, got);
+                const want = base[((c_i * 8) + rows_u - 1) * 8 * width ..][0 .. rows * width];
+                var d: usize = 0;
+                for (want, got[0 .. rows * width]) |x, y| d += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
+                if (d != 0) std.debug.print("TURBOEXL3_HY4F_ROUTED_T1V cb={s} n={d} t1v={d} routing={s} rows={d} vs_served={d}/{d} FAIL\n", .{ pack.name, n, v, if (c_i == 0) "spread" else "shared", rows, d, rows * width });
+                diff += d;
+                words += rows * width;
+            };
+            try moeRows(&g, s, rb, &pc, pf_rows, .bfloat16, got);
+            var dpf: usize = 0;
+            for (base_pf, got) |x, y| dpf += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
+            const ok = diff == 0 and dpf == 0;
+            std.debug.print("TURBOEXL3_HY4F_ROUTED_T1V cb={s} n={d} t1v={d} decode_rows=1..8 routings=spread,shared vs_served={d}/{d} prefill_rows={d} vs_served={d}/{d} {s}\n", .{ pack.name, n, v, diff, words, pf_rows, dpf, pf_rows * width, if (ok) "PASS" else "FAIL" });
+            failed += @intFromBool(!ok);
+        }
+        // red: EXL3_T1V_RED's kernels (route 3's t plus 1 at odd codewords) injected into the cached route-3 engine, one
+        // launch at a time: gu8 at 1 row, the gate|up GEMV (gu3x) and the down GEMV (down3x) at 6 rows, spread routing
+        const geo: decode.Geometry = .{ .hidden = width, .inter = width, .topk = top_k, .rate = rate, .dec = dec, .limit = limit, .clamp = .silu_out };
+        const Red = enum { gu8, gu, down };
+        for ([_]Red{ .gu8, .gu, .down }) |which| {
+            const rows: u32 = if (which == .gu8) 1 else 6;
+            var cfg = served;
+            cfg.decode_t1v = 3;
+            try config.configure(cfg);
+            root.releaseEngines();
+            const k3 = try root.kernelsFor(geo, .bfloat16);
+            const bad = try decode.newT1vKernels(3, true);
+            switch (which) {
+                .gu8 => {
+                    decode.freeKernel(k3.gu8);
+                    k3.gu8 = bad.gu8;
+                    decode.freeKernel(bad.gu);
+                    decode.freeKernel(bad.down);
+                },
+                .gu => {
+                    decode.freeKernel(k3.gu);
+                    k3.gu = bad.gu;
+                    decode.freeKernel(bad.gu8);
+                    decode.freeKernel(bad.down);
+                },
+                .down => {
+                    decode.freeKernel(k3.down);
+                    k3.down = bad.down;
+                    decode.freeKernel(bad.gu8);
+                    decode.freeKernel(bad.gu);
+                },
+            }
+            try moeRows(&g, s, rb, &spread, rows, .bfloat16, got);
+            const want = base[(rows - 1) * 8 * width ..][0 .. rows * width];
+            var d: usize = 0;
+            for (want, got[0 .. rows * width]) |x, y| d += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
+            const ok = d > 0;
+            std.debug.print("TURBOEXL3_HY4F_ROUTED_T1V_RED cb={s} n={d} planted={s} rows={d} planted_vs_served={d}/{d} {s}\n", .{ pack.name, n, @tagName(which), rows, d, rows * width, if (ok) "PASS" else "FAIL" });
             failed += @intFromBool(!ok);
         }
         root.releaseEngines();

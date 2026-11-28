@@ -130,13 +130,47 @@ template <uint N, uint WMASK, uint M, int IR> inline uint exl3_tile_cw(thread co
 // then the half route (no 32-bit multiply after the hash, no integer convert); 4 (hw2) both pair sums as one half2 at
 // once (bs + 0x64006400: 1024 + each pair's sum, no carry between the halves), widened, added and 2048 subtracted (every
 // step on integers below 2^24: exact)
+// Routes 5 to 11 (Hy4-flash's routed decode, `Config.decode_t1v`), each the same exact t again: 5 the pair sums' halves
+// added as 16-bit integers and converted from ushort; 6 the same 16-bit sum on the half route (1024 + t, 1024 subtracted
+// in half); 7 bs's halves on the half route at once (bs | 0x64006400: no carry), 1024 subtracted from each in half and
+// the two widened and added; 8 rr's four bytes converted to float and added in pairs (no SWAR step); 9 the same in half
+// (every sum an integer <= 1020: exact); 10 bs's two halves converted to float and added; 11 the same in half.
+// EXL3_T1V_RED 1 (tests only: the t routes' red check) returns route 3's t plus 1 at every odd codeword.
 #ifndef EXL3_T1V
 #define EXL3_T1V 3
+#endif
+#ifndef EXL3_T1V_RED
+#define EXL3_T1V_RED 0
 #endif
 inline float exl3_mul1_t(uint cw) {
   const uint rr = cw * 0x83DCD12Du;
   const uint bs = (rr & 0x00FF00FFu) + ((rr >> 8u) & 0x00FF00FFu);
-#if EXL3_T1V == 1
+#if EXL3_T1V_RED == 1
+  return (float(as_type<half>(ushort(bs + (bs >> 16u) + 0x6400u))) - 1024.0f) + float(cw & 1u);
+#elif EXL3_T1V == 5
+  const ushort2 p = as_type<ushort2>(bs);
+  return float(ushort(p.x + p.y));
+#elif EXL3_T1V == 6
+  const ushort2 p = as_type<ushort2>(bs);
+  return float(as_type<half>(ushort(p.x + p.y + ushort(0x6400u))) - 1024.0h);
+#elif EXL3_T1V == 7
+  const half2 h = as_type<half2>(bs | 0x64006400u);
+  return float(h.x - 1024.0h) + float(h.y - 1024.0h);
+#elif EXL3_T1V == 8
+  (void)bs;
+  const uchar4 b = as_type<uchar4>(rr);
+  return (float(b.x) + float(b.y)) + (float(b.z) + float(b.w));
+#elif EXL3_T1V == 9
+  (void)bs;
+  const uchar4 b = as_type<uchar4>(rr);
+  return float((half(b.x) + half(b.y)) + (half(b.z) + half(b.w)));
+#elif EXL3_T1V == 10
+  const ushort2 p = as_type<ushort2>(bs);
+  return float(p.x) + float(p.y);
+#elif EXL3_T1V == 11
+  const ushort2 p = as_type<ushort2>(bs);
+  return float(half(p.x) + half(p.y));
+#elif EXL3_T1V == 1
   return float((bs + (bs >> 16u)) & 0xFFFFu);
 #elif EXL3_T1V == 2
   return float(as_type<half>(ushort((bs * 0x00010001u + 0x64000000u) >> 16u))) - 1024.0f;

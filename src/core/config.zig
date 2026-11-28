@@ -19,6 +19,11 @@ pub const Config = struct {
     /// window without the variable funnel (a geometry whose expert passes 2^32 tile words keeps the 64-bit index); the
     /// same reads, decodes and FMA order, so the same bytes. A geometry's engine reads it when it is made.
     decode_iop: bool = false,
+    /// The routed decode's MUL1 route from a codeword to its byte sum t (`decode.t1v_defs`: lane/helpers.metal's
+    /// EXL3_T1V, 0 to `decode_t1v_routes` - 1): form 9's one-row gate|up launch and the x texts' GEMVs on route v; null
+    /// keeps the served texts (route 3). Every route gives the same exact t, so the same bytes. Needs `decode_iop`; a
+    /// MUL1 geometry's engine reads it when it is made (MCG decodes no t).
+    decode_t1v: ?u8 = null,
     /// Gate|up K slices per GEMV threadgroup of the fused shared expert (of its 20): 1, 2, 4, 5, 10 or 20. Launch shape
     /// only.
     shared_spt: u32 = 4,
@@ -173,7 +178,8 @@ pub const Config = struct {
             c.dense_variant < dense_variants and decBtValid(c.dec_bt) and
             (!c.banked_wave3 or (c.banked_group == 4 and !ptgSet(c))) and
             (c.decode_bt9 == 0 or c.decode_bt9 == 4) and (c.chain_bt == 0 or c.chain_bt == 2) and
-            (!c.dense_mma or c.nax) and c.pf_occ <= 1;
+            (!c.dense_mma or c.nax) and c.pf_occ <= 1 and
+            (c.decode_t1v == null or (c.decode_t1v.? < decode_t1v_routes and c.decode_iop));
     }
 
     /// Whether `c` also names the persistent grouped GEMVs (`banked_ptg`, where this build has that field; false where
@@ -191,6 +197,8 @@ pub const Config = struct {
 
 /// The grouped banked GEMVs' variant count (`decode.group_variants.len`, checked there).
 pub const banked_variants: u8 = 12;
+/// The routed decode's MUL1 t routes (`decode.t1v_defs.len`, checked there).
+pub const decode_t1v_routes: u8 = 12;
 /// DEC-ONE's GEMV variant count (`dense.dec_variants.len`, checked there).
 pub const dense_variants: u8 = 8;
 
@@ -224,6 +232,11 @@ test "turboexl3 config: the defaults are valid and served; an unserved form, sli
     // the x texts: off by default
     try t.expect(!d.decode_iop);
     try t.expect((Config{ .decode_iop = true }).valid());
+    // the routed decode's MUL1 t route: off (the served texts) by default; a route needs the x texts
+    try t.expect(d.decode_t1v == null);
+    for (0..decode_t1v_routes) |v| try t.expect((Config{ .decode_iop = true, .decode_t1v = @as(u8, @intCast(v)) }).valid());
+    try t.expect(!(Config{ .decode_iop = true, .decode_t1v = decode_t1v_routes }).valid());
+    try t.expect(!(Config{ .decode_t1v = 5 }).valid());
     try t.expect(!(Config{ .shared_spt = 3 }).valid());
     try t.expect(!(Config{ .pf_alay = 3 }).valid());
     // the routed prefill's fused finish: off by default

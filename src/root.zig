@@ -207,11 +207,24 @@ pub fn kernelsFor(geo: decode.Geometry, out_dtype: mlx.mlx_dtype) !*decode.Kerne
     // the x texts (`Config.decode_iop`): gu3's and down3's bytes; the 32-bit tile index only where an expert's tile words
     // fit it
     if (cfg.decode_iop and decode.iopFits(geo)) {
-        const x = try decode.newXKernels();
-        decode.freeKernel(k3.gu);
-        decode.freeKernel(k3.down);
-        k3.gu = x.gu;
-        k3.down = x.down;
+        if (cfg.decode_t1v != null and geo.dec.codebook == .mul1) {
+            // MUL1's t route (`Config.decode_t1v`): the x texts and form 9's one-row gate|up launch on it; the same bytes
+            const v = cfg.decode_t1v.?;
+            const x = try decode.newT1vKernels(v, false);
+            decode.freeKernel(k3.gu);
+            decode.freeKernel(k3.down);
+            decode.freeKernel(k3.gu8);
+            k3.gu = x.gu;
+            k3.down = x.down;
+            k3.gu8 = x.gu8;
+            std.debug.print("[turboexl3] routed MUL1 t route engaged (Config.decode_t1v {d}): gu8 and the x texts' GEMVs on EXL3_T1V {d}, {d} x {d} at K{d}\n", .{ v, v, geo.hidden, geo.inter, geo.rate.n / 16 });
+        } else {
+            const x = try decode.newXKernels();
+            decode.freeKernel(k3.gu);
+            decode.freeKernel(k3.down);
+            k3.gu = x.gu;
+            k3.down = x.down;
+        }
     }
     cache.get().*[i] = k3;
     return &cache.get().*[i].?;
