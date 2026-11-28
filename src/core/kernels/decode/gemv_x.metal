@@ -80,5 +80,9 @@ inline void turboexl3_gemv_x(const device uint* wbase, const device half* xrow0,
     if (M > 1u) x1 = turboexl3_x4(xrow1 + tk * 16u);
     turboexl3_x_step<N, WMASK, CB, BT, M, DEF>(w, x0, x1, lp, a);
   }
+#if EXL3_T1V_SCALED
+  // a scaled t route's sums times 2^24 (exact): the served route's sums
+  if (DEF != 0u) for (uint j = 0; j < M; ++j) for (uint t = 0; t < BT; ++t) { a[j][t][0] *= EXL3_T1V_SCALE; a[j][t][1] *= EXL3_T1V_SCALE; }
+#endif
   for (uint j = 0; j < M; ++j) turboexl3_fold<BT>(a[j], red_sg + j * 16u * BT, L);
 }

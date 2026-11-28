@@ -10,7 +10,7 @@
 //!   skipped row-slot's y row 0), at rows 1, 2, 3, 4, 6, 7, 12, 16, 24, 36 and 48
 //!   (TURBOEXL3_BANKED_ROWS), x bf16 and f32, the trellis I16 and U16, the pairs as banked_fold's byte test draws them
 //!   (up to eight row-slots of one id from 6 rows: two leads of four, then of three; skipped row-slots);
-//! - every route from a codeword to t (EXL3_T1V 0 to 11; 3 today's; 5 to 11 Hy4-flash's routed decode routes,
+//! - every route from a codeword to t (EXL3_T1V 0 to 20; 3 today's; 5 to 20 Hy4-flash's, 16 to 20 t 2^-24, compared times 2^24 routed decode routes,
 //!   `Config.decode_t1v`) gives route 3's t and the byte sum's, word for word, for all 65536 codeword states read from
 //!   I16 and from U16 trellis words (a probe kernel per route); red: EXL3_T1V_RED (route 3's t plus 1 at odd codewords)
 //!   differs from the byte sum at exactly the 32768 odd states;
@@ -303,7 +303,7 @@ test "turboexl3 gpu banked ilp: every grouped GEMV variant's gate|up outputs and
 }
 
 /// The routes from a MUL1 codeword to t (EXL3_T1V; 3 today's), each probed alone on every codeword state.
-const t_routes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+const t_routes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
 const t_dtypes = [_][]const u8{ "i16", "u16" };
 /// The probe: thread i reads codeword state i from the code array's memory as the GEMVs read a trellis (its words as
 /// uint, halfword i & 1 of word i >> 1) and writes exl3_mul1_t of it, under one route's define.
@@ -369,7 +369,7 @@ test "turboexl3 gpu banked ilp t routes: every EXL3_T1V route gives today's rout
     var failed = false;
     for (t_dtypes, 0..) |dt, j| {
         // today's route first (route 3), then every route against it and against the reference
-        const order = [_]usize{ 3, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11 };
+        const order = [_]usize{ 3, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
         for (order) |ri| {
             const r = t_routes[ri];
             const k = ks.newKernel(t_probe_names[ri][j].ptr, &.{"code"}, &.{"t"}, t_probe_body.ptr, t_probe_headers[ri].ptr, true) orelse return error.KernelCreateFailed;
@@ -381,9 +381,11 @@ test "turboexl3 gpu banked ilp t routes: every EXL3_T1V route gives today's rout
             const v = try g.hostF32(o, if (r == 3) today else got);
             var d_today: usize = 0;
             var d_ref: usize = 0;
+            // routes 16 to 18 return t 2^-24 (helpers.metal's EXL3_T1V_SCALED): compared times 2^24, exact
+            const sc: f32 = if (r >= 16) 16777216.0 else 1.0;
             for (v, today, ref_t) |x, y, z| {
-                d_today += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
-                d_ref += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(z)));
+                d_today += @intFromBool(@as(u32, @bitCast(x * sc)) != @as(u32, @bitCast(y)));
+                d_ref += @intFromBool(@as(u32, @bitCast(x * sc)) != @as(u32, @bitCast(z)));
             }
             const ok = d_today == 0 and d_ref == 0;
             if (!ok) failed = true;

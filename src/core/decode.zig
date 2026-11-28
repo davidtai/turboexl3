@@ -310,6 +310,9 @@ pub const t1v_defs = [_][:0]const u8{
     @embedFile("kernels/decode/t1v/t3.metal"), @embedFile("kernels/decode/t1v/t4.metal"),  @embedFile("kernels/decode/t1v/t5.metal"),
     @embedFile("kernels/decode/t1v/t6.metal"), @embedFile("kernels/decode/t1v/t7.metal"),  @embedFile("kernels/decode/t1v/t8.metal"),
     @embedFile("kernels/decode/t1v/t9.metal"), @embedFile("kernels/decode/t1v/t10.metal"), @embedFile("kernels/decode/t1v/t11.metal"),
+    @embedFile("kernels/decode/t1v/t12.metal"), @embedFile("kernels/decode/t1v/t13.metal"), @embedFile("kernels/decode/t1v/t14.metal"),
+    @embedFile("kernels/decode/t1v/t15.metal"), @embedFile("kernels/decode/t1v/t16.metal"), @embedFile("kernels/decode/t1v/t17.metal"),
+    @embedFile("kernels/decode/t1v/t18.metal"), @embedFile("kernels/decode/t1v/t19.metal"), @embedFile("kernels/decode/t1v/t20.metal"),
 };
 /// helpers.metal's EXL3_T1V_RED 1 (the tests' red check only: route 3's t plus 1 at every odd codeword)
 pub const t1v_red = @embedFile("kernels/decode/t1v/red.metal");

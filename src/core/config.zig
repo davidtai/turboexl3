@@ -198,7 +198,7 @@ pub const Config = struct {
 /// The grouped banked GEMVs' variant count (`decode.group_variants.len`, checked there).
 pub const banked_variants: u8 = 12;
 /// The routed decode's MUL1 t routes (`decode.t1v_defs.len`, checked there).
-pub const decode_t1v_routes: u8 = 12;
+pub const decode_t1v_routes: u8 = 21;
 /// DEC-ONE's GEMV variant count (`dense.dec_variants.len`, checked there).
 pub const dense_variants: u8 = 8;
 

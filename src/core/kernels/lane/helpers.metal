@@ -135,6 +135,17 @@ template <uint N, uint WMASK, uint M, int IR> inline uint exl3_tile_cw(thread co
 // in half); 7 bs's halves on the half route at once (bs | 0x64006400: no carry), 1024 subtracted from each in half and
 // the two widened and added; 8 rr's four bytes converted to float and added in pairs (no SWAR step); 9 the same in half
 // (every sum an integer <= 1020: exact); 10 bs's two halves converted to float and added; 11 the same in half.
+// Routes 12 to 15 take bs in three integer steps, bs = rr - 255 ((rr >> 8) & 0x00FF00FF) (one multiply-add in place of a
+// mask and an add): 12 then route 2's multiply-add to the half 1024 + t; 13 then route 4's half2; 14 the two multiply-adds
+// fused, w = 0xFF00FF01 ((rr >> 8) & 0x00FF00FF) + (0x5509D12D cw + 0x64000000) (0x5509D12D = 0x83DCD12D 0x10001,
+// 0xFF00FF01 = -255 0x10001, mod 2^32), whose top half is the half 1024 + t; 15 route 14 with 1024 subtracted in half.
+// Routes 16 to 20 return t 2^-24 (EXL3_T1V_SCALED): the pair sums read as subnormal halves (exponent 0: p 2^-24, exact,
+// no constant to add or subtract), so the GEMVs' f32 sums are the served sums times 2^-24 exactly (every term a multiple
+// of 2^-48, far above f32's normal floor) and the GEMVs multiply them by 2^24 before the fold (EXL3_T1V_SCALE): the
+// served words. 16 bs in three integer steps (as 12), its halves widened and added; 17 bs as route 3 (and, shift, and,
+// add), the same halves; 18 bs as 16, its halves added as 16-bit integers (<= 1020: still a subnormal) and widened.
+// 19 skips bs: rr's even and odd bytes as two subnormal half2s (rr & 0x00FF00FF, (rr >> 8) & 0x00FF00FF), the four
+// widened and added in f32; 20 the same with the two half2s added in half first (subnormal sums below 2^-14: exact).
 // EXL3_T1V_RED 1 (tests only: the t routes' red check) returns route 3's t plus 1 at every odd codeword.
 #ifndef EXL3_T1V
 #define EXL3_T1V 3
@@ -142,11 +153,54 @@ template <uint N, uint WMASK, uint M, int IR> inline uint exl3_tile_cw(thread co
 #ifndef EXL3_T1V_RED
 #define EXL3_T1V_RED 0
 #endif
+#if EXL3_T1V >= 16 && EXL3_T1V_RED == 0
+#define EXL3_T1V_SCALED 1
+#define EXL3_T1V_SCALE 16777216.0f
+#else
+#define EXL3_T1V_SCALED 0
+#endif
 inline float exl3_mul1_t(uint cw) {
   const uint rr = cw * 0x83DCD12Du;
   const uint bs = (rr & 0x00FF00FFu) + ((rr >> 8u) & 0x00FF00FFu);
 #if EXL3_T1V_RED == 1
   return (float(as_type<half>(ushort(bs + (bs >> 16u) + 0x6400u))) - 1024.0f) + float(cw & 1u);
+#elif EXL3_T1V == 16
+  (void)bs;
+  const half2 h = as_type<half2>(rr - 255u * ((rr >> 8u) & 0x00FF00FFu));
+  return float(h.x) + float(h.y);
+#elif EXL3_T1V == 17
+  const half2 h = as_type<half2>(bs);
+  return float(h.x) + float(h.y);
+#elif EXL3_T1V == 18
+  (void)bs;
+  const ushort2 p = as_type<ushort2>(rr - 255u * ((rr >> 8u) & 0x00FF00FFu));
+  return float(as_type<half>(ushort(p.x + p.y)));
+#elif EXL3_T1V == 19
+  (void)bs;
+  const half2 u = as_type<half2>(rr & 0x00FF00FFu);
+  const half2 v = as_type<half2>((rr >> 8u) & 0x00FF00FFu);
+  return (float(u.x) + float(v.x)) + (float(u.y) + float(v.y));
+#elif EXL3_T1V == 20
+  (void)bs;
+  const half2 s2 = as_type<half2>(rr & 0x00FF00FFu) + as_type<half2>((rr >> 8u) & 0x00FF00FFu);
+  return float(s2.x) + float(s2.y);
+#elif EXL3_T1V == 12
+  (void)bs;
+  const uint b3 = rr - 255u * ((rr >> 8u) & 0x00FF00FFu);
+  return float(as_type<half>(ushort((b3 * 0x00010001u + 0x64000000u) >> 16u))) - 1024.0f;
+#elif EXL3_T1V == 13
+  (void)bs;
+  const uint b3 = rr - 255u * ((rr >> 8u) & 0x00FF00FFu);
+  const half2 h = as_type<half2>(b3 + 0x64006400u);
+  return (float(h.x) + float(h.y)) - 2048.0f;
+#elif EXL3_T1V == 14
+  (void)bs;
+  const uint w = ((rr >> 8u) & 0x00FF00FFu) * 0xFF00FF01u + (cw * 0x5509D12Du + 0x64000000u);
+  return float(as_type<half>(ushort(w >> 16u))) - 1024.0f;
+#elif EXL3_T1V == 15
+  (void)bs;
+  const uint w = ((rr >> 8u) & 0x00FF00FFu) * 0xFF00FF01u + (cw * 0x5509D12Du + 0x64000000u);
+  return float(as_type<half>(ushort(w >> 16u)) - 1024.0h);
 #elif EXL3_T1V == 5
   const ushort2 p = as_type<ushort2>(bs);
   return float(ushort(p.x + p.y));

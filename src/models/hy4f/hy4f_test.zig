@@ -582,7 +582,7 @@ fn gpuRoutedTiles() anyerror!void {
     try testing.expectEqual(@as(usize, 0), failed);
 }
 
-test "turboexl3 gpu hy4f routed t routes: under the served form 9 (Config.decode_bt9 4, the x texts), every MUL1 t route (Config.decode_t1v 0 to 11) gives the served engine's bytes at decode rows 1 to 8 on spread and on shared routing and at a 3584-row prefill call; route 3's t plus 1 at odd codewords (EXL3_T1V_RED) in gu8, in the gate|up GEMV and in the down GEMV each moves them (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f routed t routes: under the served form 9 (Config.decode_bt9 4, the x texts), every MUL1 t route (Config.decode_t1v 0 to 20) gives the served engine's bytes at decode rows 1 to 8 on spread and on shared routing and at a 3584-row prefill call; route 3's t plus 1 at odd codewords (EXL3_T1V_RED) in gu8, in the gate|up GEMV and in the down GEMV each moves them (TURBOEXL3_GPU=1)" {
     try eachPack(gpuRoutedT1v);
 }
 
