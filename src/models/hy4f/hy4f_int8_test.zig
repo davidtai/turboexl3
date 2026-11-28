@@ -1,15 +1,19 @@
 //! Hy4-flash's int8 prefill (TURBOEXL3_HY4F_PF_INT8 in the quant plugin turboexl3_hy4f and the model plugin hy4f;
-//! lossy, off by default) at Hy4's shapes on MCG weights, each int8 path held to the exact path the control serves:
+//! lossy, off by default) at Hy4's shapes on MCG and MUL1 weights, each int8 path held to the exact path the control serves:
 //! CPU (always): the MCG int8 texts are the MUL1 ones with only the codeword's int8 and the epilogue line replaced (the
 //! weight stage statement for statement i8_helpers.metal's), int8's silu_out mids are `text_mid_t128co`'s up to the down
 //! input's values, then int8's store.
 //! GPU (TURBOEXL3_GPU=1, else skipped):
 //! - routed (`Config.pf_int8` 1 and 2 through `root.moeSwiglu`, Hy4's served routed prefill: bm 64 mixed, the 128-row
-//!   tiles, `Config.pf_occ` 1, limit 10 at silu_out): 512 experts, 1536 x 1536, top-16, weights summing to 3.998, x ~
-//!   N(0, 8^2) bf16 (hy4f_test.zig's call), K1 to K4 (TURBOEXL3_HY4F_N narrows), a 3584-row and a 3125-row prompt chunk:
-//!   int8 moved words (it ran) and agrees with the exact chain (cosine >= 0.999, the error's rms <= `routed_bar` of the
-//!   chain's, every value finite); RED: scheme 1 with the planted fault (`Config.pf_int8_fault`: the epilogue's scale
-//!   127 / 120 off) must miss that bar. Lines: TURBOEXL3_HY4F_PF_INT8_AGREE, TURBOEXL3_HY4F_PF_INT8_RED.
+//!   tiles, `Config.pf_occ` 1, limit 10 at silu_out), once per pack of hy4f_test.zig's `packs` (TURBOEXL3_HY4F_CB
+//!   narrows; cb= in every line): 512 experts, 1536 x 1536, top-16, weights summing to 3.998, x ~ N(0, 8^2) bf16
+//!   (hy4f_test.zig's call), the pack's routed rates (MCG K1 to K4, MUL1 K2; TURBOEXL3_HY4F_N narrows), a 3584-row and a
+//!   3125-row prompt chunk: int8 moved words (it ran) and agrees with the exact chain (cosine >= 0.999, the error's rms <=
+//!   `routed_bar` of the chain's, every value finite). MCG at its one center; RED: scheme 1 with the planted fault
+//!   (`Config.pf_int8_fault`: the epilogue's scale 127 / 120 off) must miss that bar. MUL1 (the deferred map's int8, MUL1's
+//!   own GEMMs) at both weight centers 510 and 509.5 (`Config.pf_int8_c2` 1020, 1019), 509.5's error rms below 510's; RED:
+//!   scheme 1 at 509.5 against the chain decoded under the other codebook must miss. Lines: TURBOEXL3_HY4F_PF_INT8_AGREE,
+//!   TURBOEXL3_HY4F_PF_INT8_CENTER, TURBOEXL3_HY4F_PF_INT8_RED.
 //! - trunk (`Config.pf_trunk_int8` at each `hy4f_pg2.trunk` shape, K4 as the 2.08 pack's trunk, pg2 served): trunk_q8_test's
 //!   battery on MCG (OFF, AGREE at `trunk_bar`, RED, SPLIT, INNER, INNER_OFF) at 100, 2048 and 4100 rows. Lines:
 //!   TURBOEXL3_HY4F_TRUNK_INT8_*.
@@ -71,17 +75,27 @@ test "turboexl3 hy4f int8 texts: MCG's int8 GEMMs are MUL1's with the codeword's
     _ = geo;
 }
 
-/// `root.moeSwiglu` at the served routed prefill with int8 scheme `scheme` (0 the exact chain), the fault `fault`
-fn routedRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const h.Call, rows: u32, base: config.Config, scheme: u8, fault: bool, out: []f32) !void {
+/// `root.moeSwiglu` at the served routed prefill with int8 scheme `scheme` (0 the exact chain) at the weights' center `c2`,
+/// the fault `fault`, under hy4f_test.zig's `dec`
+fn routedRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const h.Call, rows: u32, base: config.Config, scheme: u8, c2: u16, fault: bool, out: []f32) !void {
     var cfg = base;
     cfg.pf_int8 = scheme;
+    cfg.pf_int8_c2 = c2;
     cfg.pf_int8_fault = fault;
     try config.configure(cfg);
     root.releaseEngines();
     try h.moeRows(g, s, rb, c, rows, .bfloat16, out);
 }
 
-test "turboexl3 gpu hy4f int8 routed: the routed prompt GEMMs on int8 (Config.pf_int8 1 and 2) at Hy4's routed geometry (512 experts, 1536 x 1536, top-16, limit 10 silu_out, MCG K1 to K4) agree with the exact chain at a 3584-row and a 3125-row chunk; the planted fault misses the bar (TURBOEXL3_GPU=1)" {
+test "turboexl3 gpu hy4f int8 routed: the routed prompt GEMMs on int8 (Config.pf_int8 1 and 2) at Hy4's routed geometry (512 experts, 1536 x 1536, top-16, limit 10 silu_out; MCG K1 to K4, MUL1 K2 at both weight centers) agree with the exact chain at a 3584-row and a 3125-row chunk; MUL1's 509.5 center below 510's error; red: MCG's planted fault, MUL1 against the other codebook's chain, miss the bar (TURBOEXL3_GPU=1)" {
+    try h.eachPack(gpuRoutedInt8);
+}
+
+/// The routed int8 checks at the pack hy4f_test.zig's `eachPack` set (`h.pack`, `h.dec`): its routed rates, each scheme
+/// against the exact chain; MCG at its one center (1020) with the planted fault as the red check; MUL1 at both centers
+/// (1020 and 1019, trunk_q8_test.routedAgree's pair), 509.5's error rms below 510's (TURBOEXL3_HY4F_PF_INT8_CENTER), and
+/// as the red check scheme 1 at 1019 against the chain decoded under the other codebook (hy4f_test.zig's red form).
+fn gpuRoutedInt8() anyerror!void {
     _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
     root.releaseEngines();
     defer root.releaseEngines();
@@ -95,9 +109,12 @@ test "turboexl3 gpu hy4f int8 routed: the routed prompt GEMMs on int8 (Config.pf
     // the quant plugin's routed prefill: the routed GEMMs' 32-bit offsets
     var base = saved;
     base.pf_occ = 1;
+    const mul1 = h.dec.codebook == .mul1;
+    const cb = h.pack.name;
+    const centers: []const u16 = if (mul1) &.{ 1020, 1019 } else &.{1020};
     var failed: usize = 0;
     var nbuf: [8]u32 = undefined;
-    const rates = h.envList("TURBOEXL3_HY4F_N", &.{ 16, 32, 48, 64 }, &nbuf);
+    const rates = h.envList("TURBOEXL3_HY4F_N", h.pack.routed_n, &nbuf);
     for (rates) |n| {
         defer _ = mlx.mlx_clear_cache();
         const rate = format.Rate.fromN(n) orelse return error.Exl3RateUnsupported;
@@ -116,20 +133,42 @@ test "turboexl3 gpu hy4f int8 routed: the routed prompt GEMMs on int8 (Config.pf
             defer a.free(want);
             const got = try a.alloc(f32, words);
             defer a.free(got);
-            try routedRows(&g, s, rb, &c, rows, base, 0, false, want);
+            try routedRows(&g, s, rb, &c, rows, base, 0, 1020, false, want);
             for ([_]u8{ 1, 2 }) |scheme| {
-                try routedRows(&g, s, rb, &c, rows, base, scheme, false, got);
-                const moved = h.wordsApart(got, want);
-                const ag = t8.agreeOf(got, want);
-                const ok = moved != 0 and ag.nonfinite == 0 and ag.cos >= 0.999 and ag.rms <= routed_bar;
-                std.debug.print("TURBOEXL3_HY4F_PF_INT8_AGREE n={d} rows={d} int8={d} differing={d}/{d} cos={d:.6} rms_ratio={d:.5} bar={d:.3} nonfinite={d} {s}\n", .{ n, rows, scheme, moved, words, ag.cos, ag.rms, routed_bar, ag.nonfinite, if (ok) "PASS" else "FAIL" });
-                failed += @intFromBool(!ok);
+                var rms: [2]f64 = .{ 0, 0 };
+                for (centers, 0..) |c2, i| {
+                    try routedRows(&g, s, rb, &c, rows, base, scheme, c2, false, got);
+                    const moved = h.wordsApart(got, want);
+                    const ag = t8.agreeOf(got, want);
+                    rms[i] = ag.rms;
+                    const ok = moved != 0 and ag.nonfinite == 0 and ag.cos >= 0.999 and ag.rms <= routed_bar;
+                    std.debug.print("TURBOEXL3_HY4F_PF_INT8_AGREE cb={s} n={d} rows={d} int8={d} c2={d} differing={d}/{d} cos={d:.6} rms_ratio={d:.5} bar={d:.3} nonfinite={d} {s}\n", .{ cb, n, rows, scheme, c2, moved, words, ag.cos, ag.rms, routed_bar, ag.nonfinite, if (ok) "PASS" else "FAIL" });
+                    failed += @intFromBool(!ok);
+                }
+                if (mul1) {
+                    const center_ok = rms[1] < rms[0];
+                    std.debug.print("TURBOEXL3_HY4F_PF_INT8_CENTER cb={s} n={d} rows={d} int8={d} rms_ratio_510={d:.5} rms_ratio_509.5={d:.5} {s}\n", .{ cb, n, rows, scheme, rms[0], rms[1], if (center_ok) "PASS" else "FAIL" });
+                    failed += @intFromBool(!center_ok);
+                }
             }
-            try routedRows(&g, s, rb, &c, rows, base, 1, true, got);
-            const af = t8.agreeOf(got, want);
-            const red_ok = !(af.nonfinite == 0 and af.cos >= 0.999 and af.rms <= routed_bar);
-            std.debug.print("TURBOEXL3_HY4F_PF_INT8_RED n={d} rows={d} int8=1 fault=scale_127_120 cos={d:.6} rms_ratio={d:.5} bar={d:.3} (must miss) {s}\n", .{ n, rows, af.cos, af.rms, routed_bar, if (red_ok) "PASS" else "FAIL" });
-            failed += @intFromBool(!red_ok);
+            if (mul1) {
+                // red: scheme 1 at the served center against the exact chain decoded under the other codebook
+                try routedRows(&g, s, rb, &c, rows, base, 1, 1019, false, got);
+                const keep = h.dec;
+                h.dec = h.otherDec();
+                defer h.dec = keep;
+                try routedRows(&g, s, rb, &c, rows, base, 0, 1020, false, want);
+                const af = t8.agreeOf(got, want);
+                const red_ok = !(af.nonfinite == 0 and af.cos >= 0.999 and af.rms <= routed_bar);
+                std.debug.print("TURBOEXL3_HY4F_PF_INT8_RED cb={s} n={d} rows={d} int8=1 c2=1019 against=the other codebook's chain cos={d:.6} rms_ratio={d:.5} bar={d:.3} (must miss) {s}\n", .{ cb, n, rows, af.cos, af.rms, routed_bar, if (red_ok) "PASS" else "FAIL" });
+                failed += @intFromBool(!red_ok);
+            } else {
+                try routedRows(&g, s, rb, &c, rows, base, 1, 1020, true, got);
+                const af = t8.agreeOf(got, want);
+                const red_ok = !(af.nonfinite == 0 and af.cos >= 0.999 and af.rms <= routed_bar);
+                std.debug.print("TURBOEXL3_HY4F_PF_INT8_RED cb={s} n={d} rows={d} int8=1 fault=scale_127_120 cos={d:.6} rms_ratio={d:.5} bar={d:.3} (must miss) {s}\n", .{ cb, n, rows, af.cos, af.rms, routed_bar, if (red_ok) "PASS" else "FAIL" });
+                failed += @intFromBool(!red_ok);
+            }
         }
     }
     try testing.expectEqual(@as(usize, 0), failed);

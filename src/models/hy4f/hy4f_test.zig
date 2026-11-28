@@ -100,14 +100,14 @@ const sigma: f32 = 8;
 /// tests always ran (routed K1 to K4, every trunk linear and the head K6). `mul1`: turboderp's sc_2.00bpw pack
 /// (turboderp/Hy4-flash-exl3, its shard headers): routed K2 on every MoE layer; attention q_a, q_b, kv_a, linear_gate,
 /// o_proj, the latent MoE's routed_expert_down / up and the shared expert K6; layer 0's dense MLP and the head K4.
-const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, dense_k: u32, head_k: u32 };
-const packs = [_]Pack{
+pub const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, dense_k: u32, head_k: u32 };
+pub const packs = [_]Pack{
     .{ .name = "mcg", .dec = .mcg, .routed_n = &.{ 16, 32, 48, 64 }, .dense_k = 6, .head_k = 6 },
     .{ .name = "mul1", .dec = .mul1, .routed_n = &.{32}, .dense_k = 4, .head_k = 4 },
 };
 /// The pack a GPU test's body runs at (`eachPack` sets both; the CPU tests read the first pack's)
-var pack: *const Pack = &packs[0];
-var dec: format.Decode = .mcg;
+pub var pack: *const Pack = &packs[0];
+pub var dec: format.Decode = .mcg;
 
 /// The pack's K for a trunk linear in -> out: layer 0's dense MLP (3072 -> 13824, 13824 -> 3072) at `dense_k`, the head
 /// at `head_k`, every other trunk linear K6
@@ -118,14 +118,14 @@ fn kOf(in: u32, out: u32) u32 {
 }
 
 /// The other codebook (a red check: the reference decoded under it must miss)
-fn otherDec() format.Decode {
+pub fn otherDec() format.Decode {
     return .{ .codebook = if (dec.codebook == .mcg) .mul1 else .mcg };
 }
 
 /// A GPU test's body once per pack in `packs` (TURBOEXL3_HY4F_CB narrows: "mcg", "mul1", comma-separated), `pack` and
 /// `dec` set for it and a TURBOEXL3_HY4F_PACK line before it; every pack runs and the first failure is returned (a skip
 /// returns at once). The first pack's again after.
-fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
+pub fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
     defer {
         pack = &packs[0];
         dec = packs[0].dec;
