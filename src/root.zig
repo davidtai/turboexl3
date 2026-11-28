@@ -793,6 +793,8 @@ const pf_logged = Global(bool, "root_pf_logged", false);
 const pf_class_logged = Global(bool, "root_pf_class_logged", false);
 /// `Config.pf_int8`'s engage line, once a process
 const pf_i8_logged = Global(bool, "root_pf_i8_logged", false);
+/// `Config.pf_t1s`'s engage line, once a process
+const pf_t1s_logged = Global(bool, "root_pf_t1s_logged", false);
 
 /// The served prefill variant: 64-row tiles (bm 64) with the register path for <= 32-row remainders in one launch (mixed),
 /// the double-buffered weight stage, unrolled MMA sub-steps, the stage in NAX fragment order and the integer-rate reader
@@ -820,11 +822,13 @@ fn pfOptions() prefill.Options {
     o.defer_affine = config.get().pf_defer_affine;
     o.occ = config.get().pf_occ;
     o.occ_fault = config.get().pf_occ_fault;
+    o.t1s = config.get().pf_t1s;
     return o;
 }
 
-/// `pfOptions` with what `geo` cannot take dropped: the options `prefillFor` builds the geometry's kernels with.
-fn pfOptionsFor(geo: prefill.Geometry) prefill.Options {
+/// `pfOptions` with what `geo` cannot take dropped: the options `prefillFor` builds the geometry's kernels with (pub: the
+/// timing tests build the served engine's stages and probes from it).
+pub fn pfOptionsFor(geo: prefill.Geometry) prefill.Options {
     var o = pfOptions();
     if (geo.rate.n % 16 != 0) o.intr = false; // the integer-rate reader needs whole bits per weight
     if (!o.intr or o.small == .off) o.sintr = false; // the register path's use of it: intr's, where a register path runs
@@ -849,6 +853,9 @@ fn pfOptionsFor(geo: prefill.Geometry) prefill.Options {
     // the GEMMs' occupancy variant: the 128-row tiles' four GEMM launches, not the compact mixed outputs'
     if (!o.t128 or o.t128_zfit) o.occ = 0;
     if (o.occ == 0) o.occ_fault = false;
+    // the subnormal byte sums: the 128-row tiles' four GEMM launches on the deferred map (MUL1), not the compact mixed
+    // outputs', int8's or the fused finish's
+    if (!o.t128 or !o.defer_affine or o.t128_zfit) o.t1s = 0;
     // the size classes: the 128-row tiles' arrays at their sorted positions (not the compact mixed outputs)
     if (!o.t128 or o.t128_zfit) o.size_class = false;
     // int8 gate|up and down: beside the 128-row tiles, on the deferred map, the mixed outputs at their sorted positions
@@ -861,6 +868,7 @@ fn pfOptionsFor(geo: prefill.Geometry) prefill.Options {
     // the fused finish: a row's one slot (top-1), the 128-row tiles (one down launch over both tables), whole 128-column
     // blocks a threadgroup, its staging within 32 KB
     if (geo.topk != 1 or !o.t128 or o.t128_bk128 or o.t128_zfit or o.size_class or o.int8 != 0 or (o.ncb != 2 and o.ncb != 4) or o.wsp != 0 or o.dfinBytes() > 32768) o.dfin = false;
+    if (o.int8 != 0 or o.dfin) o.t1s = 0;
     return o;
 }
 
@@ -885,6 +893,10 @@ fn prefillFor(geo: prefill.Geometry) !*prefill.Prefill {
     if (o.size_class and !pf_class_logged.get().*) {
         pf_class_logged.get().* = true;
         std.debug.print("[turboexl3] prefill size classes engaged: a routed call's row-slot-sized arrays at multiples of {d} rows\n", .{prefill.size_class_rows});
+    }
+    if (o.t1s != 0 and !pf_t1s_logged.get().*) {
+        pf_t1s_logged.get().* = true;
+        std.debug.print("[turboexl3] prefill t1s engaged: the routed GEMMs' MUL1 byte sums from their subnormal pair sums (t1s {d}: t 2^-{d} into the matrix units; the same bytes)\n", .{ o.t1s, @as(u32, if (o.t1s == 2) 24 else 10) });
     }
     if (o.int8 != 0 and !pf_i8_logged.get().*) {
         pf_i8_logged.get().* = true;

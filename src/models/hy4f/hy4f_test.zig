@@ -73,6 +73,9 @@
 //! - prefill occ: the routed prompt GEMMs' occupancy variant (`Config.pf_occ` 1) against the served engine byte for
 //!   byte at 3584, 3125 and 31 rows, the pack's routed K; its planted fault must move words. Lines: TURBOEXL3_HY4F_OCC_WORDS,
 //!   TURBOEXL3_HY4F_OCC_RED.
+//! - prefill t1s: the routed prompt GEMMs' subnormal byte sums (`Config.pf_t1s` 1 and 2) against the served engine byte
+//!   for byte at 3584, 3125 and 31 rows, MUL1 K2, x bf16 and f32; its planted fault (3) must move words. Lines:
+//!   TURBOEXL3_HY4F_T1S_WORDS, TURBOEXL3_HY4F_T1S_RED.
 const std = @import("std");
 const sdk = @import("sdk");
 const mlx = sdk.mlx;
@@ -2913,6 +2916,79 @@ fn gpuOcc() anyerror!void {
             const r = wordsApart(got, want);
             std.debug.print("TURBOEXL3_HY4F_OCC_RED cb={s} n={d} rows={d} occ={d} fault moved={d}/{d} (must be > 0) {s}\n", .{ pack.name, n, rows, occ, r, got.len, if (r > 0) "PASS" else "FAIL" });
             failed += @intFromBool(r == 0);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// `moeRows` on the served engine (`Config.pf_occ` 1, the quant plugin's) with the routed GEMMs' subnormal byte sums `t1s`
+/// (`Config.pf_t1s`; 3 its planted fault), the engines rebuilt for it (they read the configuration when made).
+fn t1sRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, t1s: u8, saved: config.Config, dt: mlx.mlx_dtype, out: []f32) !void {
+    var cfg = saved;
+    cfg.pf_occ = 1;
+    cfg.pf_t1s = t1s;
+    try config.configure(cfg);
+    root.releaseEngines();
+    try moeRows(g, s, rb, c, rows, dt, out);
+}
+
+// The routed prompt GEMMs' MUL1 byte sums from their subnormal pair sums (`Config.pf_t1s` 1: t 2^-10 into the matrix units, 2:
+// t 2^-24; `prefill.Options.t1s`) on the served engine (`root.moeSwiglu`: bm 64 mixed, the 128-row tiles, alay 2, pf_occ 1,
+// Hy4's clamp) at a 3,584-row and a 3,125-row prompt chunk and a 31-row tail, MUL1 K2, spread routing, x bf16 and f32: each
+// gives the served engine's bytes (pf_t1s 0); its planted fault (3: t + 1 at odd codewords) moves them. Under MCG the switch
+// is dropped (no deferred map): reported inert.
+test "turboexl3 gpu hy4f prefill t1s: the routed prompt GEMMs' subnormal byte sums (Config.pf_t1s 1 and 2) give the served engine's bytes at 3584, 3125 and 31 rows, MUL1 K2, x bf16 and f32; the planted fault moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuT1s);
+}
+
+fn gpuT1s() anyerror!void {
+    _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
+    if (pack.dec.codebook != .mul1) {
+        std.debug.print("TURBOEXL3_HY4F_T1S_WORDS cb={s} inert (no deferred map: pf_t1s is dropped)\n", .{pack.name});
+        return;
+    }
+    root.releaseEngines();
+    defer root.releaseEngines();
+    const s = mlx.mlx_default_gpu_stream_new();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const a = std.heap.page_allocator;
+    var g = try G.init(a, s);
+    defer g.deinit();
+    const saved = config.get().*;
+    defer config.configure(saved) catch unreachable;
+    var failed: usize = 0;
+    var nbuf: [8]u32 = undefined;
+    const rates = envList("TURBOEXL3_HY4F_N", pack.routed_n, &nbuf);
+    for (rates) |n| {
+        defer _ = mlx.mlx_clear_cache();
+        const rate = format.Rate.fromN(n) orelse return error.Exl3RateUnsupported;
+        const mark = g.mark();
+        defer g.resetTo(mark);
+        var prng = std.Random.DefaultPrng.init(0x7151 ^ @as(u64, n));
+        const rnd = prng.random();
+        var bank = try ref.synthBank(a, rnd, experts, width, width, rate);
+        defer bank.deinit(a);
+        const rb = try rootBank(&g, &bank);
+        for ([_]u32{ 3584, 3125, 31 }) |rows| {
+            var c = try Call.make(a, rnd, rows);
+            defer c.deinit(a);
+            const want = try a.alloc(f32, rows * width);
+            defer a.free(want);
+            const got = try a.alloc(f32, rows * width);
+            defer a.free(got);
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+                try t1sRows(&g, s, rb, &c, rows, 0, saved, dt, want);
+                for ([_]u8{ 1, 2 }) |t1s| {
+                    try t1sRows(&g, s, rb, &c, rows, t1s, saved, dt, got);
+                    const d = wordsApart(got, want);
+                    std.debug.print("TURBOEXL3_HY4F_T1S_WORDS cb={s} n={d} rows={d} x={s} t1s={d} against=served(pf_occ 1, pf_t1s 0) differing={d}/{d} {s}\n", .{ pack.name, n, rows, @tagName(dt), t1s, d, got.len, if (d == 0) "PASS" else "FAIL" });
+                    failed += @intFromBool(d != 0);
+                }
+                try t1sRows(&g, s, rb, &c, rows, 3, saved, dt, got);
+                const r = wordsApart(got, want);
+                std.debug.print("TURBOEXL3_HY4F_T1S_RED cb={s} n={d} rows={d} x={s} t1s=3 (t + 1 at odd codewords) moved={d}/{d} (must be > 0) {s}\n", .{ pack.name, n, rows, @tagName(dt), r, got.len, if (r > 0) "PASS" else "FAIL" });
+                failed += @intFromBool(r == 0);
+            }
         }
     }
     try testing.expectEqual(@as(usize, 0), failed);

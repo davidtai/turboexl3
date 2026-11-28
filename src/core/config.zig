@@ -162,6 +162,10 @@ pub const Config = struct {
     pf_occ: u8 = 0,
     /// The red checks' planted fault in `pf_occ`'s variant (`prefill.Options.occ_fault`; tests only, outputs wrong).
     pf_occ_fault: bool = false,
+    /// The routed prefill GEMMs' MUL1 byte sums from their subnormal pair sums (`prefill.Options.t1s`: 1 t 2^-10 into the
+    /// matrix units, 2 t 2^-24, the epilogue's A scaled back; 3 the red checks' planted fault, outputs wrong; 0 the served
+    /// kernels), where the 128-row tiles run on a MUL1 geometry. The same bytes (1, 2).
+    pf_t1s: u8 = 0,
 
     /// Whether every field holds a value the library serves.
     pub fn valid(c: Config) bool {
@@ -178,7 +182,7 @@ pub const Config = struct {
             c.dense_variant < dense_variants and decBtValid(c.dec_bt) and
             (!c.banked_wave3 or (c.banked_group == 4 and !ptgSet(c))) and
             (c.decode_bt9 == 0 or c.decode_bt9 == 4) and (c.chain_bt == 0 or c.chain_bt == 2) and
-            (!c.dense_mma or c.nax) and c.pf_occ <= 1;
+            (!c.dense_mma or c.nax) and c.pf_occ <= 1 and c.pf_t1s <= 3;
     }
 
     /// Whether `c` also names the persistent grouped GEMVs (`banked_ptg`, where this build has that field; false where

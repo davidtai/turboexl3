@@ -343,7 +343,14 @@ const gemm_small_3_2 = @embedFile("kernels/prefill/gemm_small_3_2.metal");
 /// from two rows in that slot order (`exl3pf_afrag2`: both 16-deep halves of a 32-deep step; `exl3pf_afrag4`: one slice),
 /// B^T from one trellis tile decoded with the permuted lane plan; the first-fragment-row MMA (`exl3pf_mma_top`, H16); and the
 /// codeword reader both GEMM bodies decode through (`exl3pf_cw`).
-const metal_small_helpers = @embedFile("kernels/prefill/small_helpers.metal");
+const metal_small_helpers = small_helpers_1 ++ small_helpers_2;
+/// `metal_small_helpers` cut after its deferred MUL1 map and weight (`small_helpers_1`: `exl3pf_affine`, `exl3pf_w`), the
+/// piece `Options.t1s`'s variant replaces (`small_helpers_t1s`)
+const small_helpers_1 = @embedFile("kernels/prefill/small_helpers_1.metal");
+const small_helpers_2 = @embedFile("kernels/prefill/small_helpers_2.metal");
+/// `header_nax` with `Options.t1s`'s deferred map and weight (`small_helpers_t1s`, read under the EXL3_PF_T1S its variant
+/// defines ahead of it) in `small_helpers_1`'s place
+const header_nax_t1s = steel_nax ++ using_steel ++ decode.header ++ @embedFile("kernels/prefill/small_helpers_t1s.metal") ++ small_helpers_2 ++ metal_gemm_helpers;
 
 /// The NAX lane L's trellis lane for the register path: L' = (b4, b2, b1, b3, b0).
 pub fn smallLanePlan(l: u32) u32 {
@@ -689,6 +696,12 @@ pub const Options = struct {
     /// The red checks' planted fault in `occ`'s variant (tests only; outputs wrong): the register path's last K step left
     /// out, and the shared-decode body's trellis words read in swapped pairs
     occ_fault: bool = false,
+    /// The routed GEMMs' MUL1 byte sums from their subnormal pair sums (`EXL3_PF_T1S` in their header,
+    /// kernels/prefill/small_helpers_t1s.metal; 0 the served kernels): 1, t 2^-10 into the matrix units and the epilogue's A
+    /// times 2^10; 2, t 2^-24 and A times 2^24; 3, the red checks' planted fault (1 with t + 1 at odd codewords; outputs
+    /// wrong). Every product and f32 sum is the served one times a power of two: identical outputs (1, 2). The 128-row
+    /// tiles' four GEMM launches take it: needs `t128` and the deferred map, without `t128_zfit`, int8 or the fused finish
+    t1s: u8 = 0,
 
     pub const Small = enum { off, all, mixed };
 
@@ -729,6 +742,7 @@ pub const Options = struct {
         if (o.int8 > 2 or (o.int8 != 0 and (!o.t128 or !o.defer_affine or o.t128_zfit))) return false;
         if (o.int8_c2 != 1020 and o.int8_c2 != 1019) return false;
         if (o.occ > 1 or (o.occ != 0 and (!o.t128 or o.t128_zfit)) or (o.occ_fault and o.occ == 0)) return false;
+        if (o.t1s > 3 or (o.t1s != 0 and (!o.t128 or !o.defer_affine or o.t128_zfit or o.int8 != 0 or o.dfin))) return false;
         // the fused finish runs its own down launch over the 128-row tiles' tables at their sorted positions: none of the
         // other 128-row tile options (their 128-deep stages, the compact mixed outputs, the size classes, int8) beside it
         if (o.dfin and (o.t128_bk128 or o.t128_zfit or o.size_class or o.int8 != 0)) return false;
@@ -909,21 +923,32 @@ pub fn t128Tables(a: std.mem.Allocator, counts: []const u32, bm: u32, cut: u8, t
 }
 
 /// `header_nax` with `Options.occ`'s variant defined (`EXL3_PF_OCC`, read by the GEMM helpers and both bodies; bit 4 the
-/// red checks' planted fault, `Options.occ_fault`); 0 is `header_nax` itself (the served kernels' text).
-fn headerNaxOcc(code: u8) [:0]const u8 {
+/// red checks' planted fault, `Options.occ_fault`) and `Options.t1s`'s (`EXL3_PF_T1S` ahead of `header_nax_t1s`); both 0 is
+/// `header_nax` itself (the served kernels' text).
+fn headerNaxOcc(code: u8, t1s: u8) [:0]const u8 {
     return switch (code) {
-        inline 1, 5 => |c| comptime sentinel(std.fmt.comptimePrint("#define EXL3_PF_OCC {d}\n", .{c}) ++ header_nax),
+        inline 0, 1, 5 => |c| switch (t1s) {
+            inline 1, 2, 3 => |v| comptime sentinel((if (c == 0) "" else @embedFile(std.fmt.comptimePrint("kernels/prefill/def_occ_{d}.metal", .{c}))) ++
+                @embedFile(std.fmt.comptimePrint("kernels/prefill/def_t1s_{d}.metal", .{v})) ++ header_nax_t1s),
+            else => if (c == 0) header_nax else comptime sentinel(std.fmt.comptimePrint("#define EXL3_PF_OCC {d}\n", .{c}) ++ header_nax),
+        },
         else => header_nax,
     };
 }
-/// The 128-row tiles' four GEMM kernels' names by `Options.occCode` (a variant's text is its own kernel)
-fn t128GemmNames(code: u8) [4][*:0]const u8 {
+/// The 128-row tiles' four GEMM kernels' names by `Options.occCode` and `Options.t1s` (a variant's text is its own kernel)
+fn t128GemmNames(code: u8, t1s: u8) [4][*:0]const u8 {
     return switch (code) {
-        inline 1, 5 => |c| comptime .{
-            std.fmt.comptimePrint("turboexl3_pf_t128_gum_o{d}", .{c}),
-            std.fmt.comptimePrint("turboexl3_pf_t128_gut_o{d}", .{c}),
-            std.fmt.comptimePrint("turboexl3_pf_t128_dnm_o{d}", .{c}),
-            std.fmt.comptimePrint("turboexl3_pf_t128_dnt_o{d}", .{c}),
+        inline 0, 1, 5 => |c| switch (t1s) {
+            inline 0, 1, 2, 3 => |v| comptime blk: {
+                const sfx = (if (c == 0) "" else std.fmt.comptimePrint("_o{d}", .{c})) ++ (if (v == 0) "" else std.fmt.comptimePrint("_s{d}", .{v}));
+                break :blk .{
+                    "turboexl3_pf_t128_gum" ++ sfx,
+                    "turboexl3_pf_t128_gut" ++ sfx,
+                    "turboexl3_pf_t128_dnm" ++ sfx,
+                    "turboexl3_pf_t128_dnt" ++ sfx,
+                };
+            },
+            else => .{ "turboexl3_pf_t128_gum", "turboexl3_pf_t128_gut", "turboexl3_pf_t128_dnm", "turboexl3_pf_t128_dnt" },
         },
         else => .{ "turboexl3_pf_t128_gum", "turboexl3_pf_t128_gut", "turboexl3_pf_t128_dnm", "turboexl3_pf_t128_dnt" },
     };
@@ -953,9 +978,9 @@ pub const T128Kernels = struct {
         fin: mlx.mlx_fast_metal_kernel,
     };
 
-    fn init(limit: u32, clamp: format.ClampAt, zfit: bool, occ: u8) !T128Kernels {
-        const hn = headerNaxOcc(occ);
-        const nm = t128GemmNames(occ);
+    fn init(limit: u32, clamp: format.ClampAt, zfit: bool, occ: u8, t1s: u8) !T128Kernels {
+        const hn = headerNaxOcc(occ, t1s);
+        const nm = t128GemmNames(occ, t1s);
         var k: T128Kernels = .{
             .route = ks.newKernel("turboexl3_pf_t128_route", &froute_in, &froute_t128_out, text_froute_t128, header_small, true) orelse return error.KernelCreateFailed,
             .gu_mixed = ks.newKernel(nm[0], &gemm2_in, &gemm2_out, gemm2m_text, hn, true) orelse return error.KernelCreateFailed,
@@ -1112,7 +1137,7 @@ pub const Prefill = struct {
             else
                 ks.newKernel("turboexl3_pf_mid_vcs", &mid_in, &mid_out, text_mid_vcs, header_small, true)) orelse return error.KernelCreateFailed,
             .fin_v = ks.newKernel("turboexl3_pf_fin_v", &fin_in, &fin_out, text_finish_v, header_small, true) orelse return error.KernelCreateFailed,
-            .t128_k = if (!opts.t128) null else try T128Kernels.init(geo.limit, geo.clamp, opts.t128_zfit, opts.occCode()),
+            .t128_k = if (!opts.t128) null else try T128Kernels.init(geo.limit, geo.clamp, opts.t128_zfit, opts.occCode(), opts.t1s),
             .dfin_k = if (!opts.dfin) null else ks.newKernel("turboexl3_pf_dfin", &dfin_in, &dfin_out, text_dfin, header_nax_dfin, true) orelse return error.KernelCreateFailed,
             .i8_k = if (opts.int8 == 0) null else try I8Kernels.init(geo.limit, opts.int8_c2),
         };

@@ -30,6 +30,7 @@ const G = support.Graph;
 const format = @import("../../core/format.zig");
 const root = @import("../../root.zig");
 const config = @import("../../core/config.zig");
+const prefill = @import("../../core/prefill.zig");
 
 const testing = std.testing;
 
@@ -61,7 +62,7 @@ const shapes = [_]Shape{
     .{ .name = "lm_head", .in = 3072, .out = 120832, .copies = 1, .fixed_k = 4 },
 };
 
-const Arm = struct { name: []const u8, dec: format.Decode, k: u32 };
+const Arm = struct { name: []const u8, dec: format.Decode, k: u32, t1s: u8 = 0 };
 const arms = [_]Arm{
     .{ .name = "mcg4", .dec = .mcg, .k = 4 },
     .{ .name = "mul1_6", .dec = .mul1, .k = 6 },
@@ -248,7 +249,7 @@ test "turboexl3 gpu hy4f time: MUL1 against MCG at every Hy4 trunk shape and the
     var rbuf: [8]u32 = undefined;
     const rows_l = envList("TURBOEXL3_HY4F_TIME_ROWS", &.{ 1, 6, 3125, 3584 }, &rbuf);
     if (envNames("TURBOEXL3_HY4F_TIME_FAMILIES", "dense")) try timeDense(&g, a, s, rnd, pool, rows_l, floor_us);
-    if (envNames("TURBOEXL3_HY4F_TIME_FAMILIES", "routed")) try timeRouted(&g, a, s, rnd, pool, rows_l, floor_us);
+    if (envNames("TURBOEXL3_HY4F_TIME_FAMILIES", "routed")) try timeRouted(&g, a, s, rnd, pool, rows_l, floor_us, base);
 }
 
 fn timeDense(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, pool: []const u16, rows_l: []const u32, floor_us: f64) !void {
@@ -284,6 +285,57 @@ fn timeDense(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, po
 }
 
 const RoutedCtx = struct { s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const root.Bank, inds: []const mlx.mlx_array, sc: mlx.mlx_array, dec: format.Decode };
+
+/// The routed arms: the served texts under each codebook, and MUL1 with the prefill GEMMs' subnormal byte sums
+/// (`Config.pf_t1s` 1 and 2; prompt rows only, so their decode rows are mul1_2's)
+const routed_arms = [_]Arm{
+    .{ .name = "mcg2", .dec = .mcg, .k = 2 },
+    .{ .name = "mul1_2", .dec = .mul1, .k = 2 },
+    .{ .name = "mul1_2s1", .dec = .mul1, .k = 2, .t1s = 1 },
+    .{ .name = "mul1_2s2", .dec = .mul1, .k = 2, .t1s = 2 },
+};
+
+/// The prefill chain's stages, cumulatively (TURBOEXL3_HY4F_TIME_PF_STAGES): a call's arrays through stage `stage` (1 route,
+/// 2 the prepare, 3 gate|up, 4 mid, 5 down, 6 finish) on `pf`, every array adopted by `g`
+const stage_names = [_][]const u8{ "route", "prep", "gate_up", "mid", "down", "finish" };
+const StageCtx = struct { s: mlx.mlx_stream, pf: *prefill.Prefill, x: mlx.mlx_array, banks: []const root.Bank, inds: []const mlx.mlx_array, sc: mlx.mlx_array, rows: u32, stage: usize };
+
+fn stageCall(c: StageCtx, g: *G, i: usize) anyerror!mlx.mlx_array {
+    const bank = c.banks[i % c.banks.len];
+    const ops: prefill.Operands = .{ .gate_t = bank.gate.trellis, .gate_suh = bank.gate.suh, .gate_svh = bank.gate.svh, .up_t = bank.up.trellis, .up_suh = bank.up.suh, .up_svh = bank.up.svh, .down_t = bank.down.trellis, .down_suh = bank.down.suh, .down_svh = bank.down.svh };
+    const S: u32 = c.rows * top_k;
+    const inds = try g.reshape(c.inds[i], &.{ci(S)});
+    const rt = try c.pf.routeT128(c.s, inds, S);
+    for ([_]mlx.mlx_array{ rt.order, rt.tiles, rt.tiles128, rt.xbase }) |r| _ = try g.adopt(r);
+    if (c.stage == 1) return g.concat(&.{ try g.astype(rt.order, .float32), try g.astype(try g.reshape(rt.tiles, &.{-1}), .float32), try g.astype(try g.reshape(rt.tiles128, &.{-1}), .float32), try g.astype(rt.xbase, .float32) }, 0);
+    const x2 = try g.reshape(c.x, &.{ ci(c.rows), ci(width) });
+    const po = try c.pf.prep(c.s, x2, inds, rt.order, ops, S);
+    for (po) |p| _ = try g.adopt(p);
+    if (c.stage == 2) return lastOf(g, &.{ po[0], po[1], po[3], po[4] });
+    const zgu = try c.pf.gemmGUT128(c.s, rt, po[0], po[1], po[3], po[4], ops, S);
+    for (zgu.m[0..zgu.n]) |m| _ = try g.adopt(m);
+    for (zgu.t[0..zgu.n]) |t| _ = try g.adopt(t);
+    if (c.stage == 3) return lastOf(g, &.{ zgu.m[0], zgu.m[1], zgu.t[0], zgu.t[1] });
+    const xd = try c.pf.midT128(c.s, zgu, rt, inds, ops, S);
+    for (xd) |p| _ = try g.adopt(p);
+    if (c.stage == 4) return lastOf(g, &.{ xd[0], xd[1] });
+    const zd = try c.pf.gemmDT128(c.s, rt, xd[0], xd[1], ops, S);
+    for (zd.m[0..zd.n]) |m| _ = try g.adopt(m);
+    for (zd.t[0..zd.n]) |t| _ = try g.adopt(t);
+    if (c.stage == 5) return lastOf(g, &.{ zd.m[0], zd.t[0] });
+    const sc = try g.reshape(c.sc, &.{ci(S)});
+    return g.adopt(try c.pf.finishT128(c.s, zd, rt.xbase, inds, po[2], sc, ops, c.rows, .bfloat16));
+}
+
+/// One array that depends on every one of `xs` (each one's first element, summed), so evaluating it runs each launch
+fn lastOf(g: *G, xs: []const mlx.mlx_array) !mlx.mlx_array {
+    var acc: ?mlx.mlx_array = null;
+    for (xs) |x| {
+        const one = try g.astype(try g.slice(try g.reshape(x, &.{-1}), &.{0}, &.{1}, &.{1}), .float32);
+        acc = if (acc) |a| try g.add(a, one) else one;
+    }
+    return acc.?;
+}
 
 fn routedCall(c: RoutedCtx, g: *G, i: usize) anyerror!mlx.mlx_array {
     return g.adopt(try root.moeSwiglu(c.s, c.x, c.banks[i % c.banks.len], c.inds[i], c.sc, c.dec, limit, .silu_out));
@@ -329,7 +381,7 @@ fn distinct(picks: []const u32) usize {
     return d;
 }
 
-fn timeRouted(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, pool: []const u16, rows_l: []const u32, floor_us: f64) !void {
+fn timeRouted(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, pool: []const u16, rows_l: []const u32, floor_us: f64, base: config.Config) !void {
     const k: u32 = 2;
     const n = 16 * k;
     var bbuf: [1]u32 = undefined;
@@ -395,13 +447,40 @@ fn timeRouted(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, p
         try g.evalAll(&.{ x, sc });
         const dmean = @as(f64, @floatFromInt(dsum)) / @as(f64, @floatFromInt(layers));
         std.debug.print("TURBOEXL3_HY4F_TIME_ROUTES rows={d} layers={d} routing={s} distinct_mean={d:.2}\n", .{ rows, layers, if (real) "real" else "synthetic", dmean });
-        for ([_]Arm{ .{ .name = "mcg2", .dec = .mcg, .k = 2 }, .{ .name = "mul1_2", .dec = .mul1, .k = 2 } }) |arm| {
+        for (routed_arms) |arm| {
+            if (!envNames("TURBOEXL3_HY4F_TIME_ARMS", arm.name)) continue;
+            // t1s acts at prompt rows only: at decode rows its arms are mul1_2's
+            if (arm.t1s != 0 and rows <= 64) continue;
             root.releaseEngines();
+            var cfg = served(base);
+            cfg.pf_t1s = arm.t1s;
+            try config.configure(cfg);
+            defer config.configure(served(base)) catch unreachable;
             const t = try timeCalls(g, a, layers, RoutedCtx{ .s = s, .x = x, .banks = banks, .inds = inds, .sc = sc, .dec = arm.dec }, routedCall);
             var eb: [64]u8 = undefined;
             const extra = std.fmt.bufPrint(&eb, " distinct_mean={d:.2} routing={s}", .{ dmean, if (real) "real" else "synthetic" }) catch "";
             const wf: f64 = @floatFromInt(width);
             report("routed", arm.name, k, rows, layers, t, dmean * expert_bytes, 2.0 * 3.0 * @as(f64, @floatFromInt(rows * top_k)) * wf * wf, floor_us, extra);
+            // the served engine's chain stage by stage and its GEMM probes (`prefill.Options.probe`: 1 no trellis read or
+            // decode, 4 no A loads, 8 no B loads; outputs wrong), the same calls evaluated together (batch, per call)
+            if (rows > 64 and arm.dec.codebook == .mul1 and std.c.getenv("TURBOEXL3_HY4F_TIME_PF_STAGES") != null) {
+                const geo: prefill.Geometry = .{ .hidden = width, .inter = width, .topk = top_k, .experts = experts, .rate = format.Rate.fromN(n).?, .dec = arm.dec, .limit = limit, .clamp = .silu_out };
+                var prev: f64 = 0;
+                for ([_]u8{ 0, 1, 4, 8 }) |probe| {
+                    var o = root.pfOptionsFor(geo);
+                    o.probe = probe;
+                    var pf = try prefill.Prefill.init(geo, o);
+                    defer pf.deinit();
+                    const first: usize = if (probe == 0) 1 else stage_names.len;
+                    for (first..stage_names.len + 1) |st| {
+                        const ts = try timeCalls(g, a, layers, StageCtx{ .s = s, .pf = &pf, .x = x, .banks = banks, .inds = inds, .sc = sc, .rows = rows, .stage = st }, stageCall);
+                        if (probe == 0) {
+                            std.debug.print("TURBOEXL3_HY4F_TIME_STAGE arm={s} rows={d} through={s} batch_us={d:.2} stage_us={d:.2} serial_us={d:.2}\n", .{ arm.name, rows, stage_names[st - 1], ts.batch_us, ts.batch_us - prev, ts.serial_us });
+                            prev = ts.batch_us;
+                        } else std.debug.print("TURBOEXL3_HY4F_TIME_PROBE arm={s} rows={d} probe={d} batch_us={d:.2} served_batch_us={d:.2} removes_us={d:.2}\n", .{ arm.name, rows, probe, ts.batch_us, prev, prev - ts.batch_us });
+                    }
+                }
+            }
         }
     }
 }
