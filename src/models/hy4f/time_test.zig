@@ -15,8 +15,7 @@
 //!   trellis words decoded under each codebook), over 41 layers' calls cycling `banks` device banks, x bf16. Routing from
 //!   real calls when TURBOEXL3_HY4F_ROUTES names hy4f's HY4F_ROUTE_DUMP folder (verify<n>-l<L>.u32 [6, 16]: rows 1 and
 //!   6; prompt<n>-r<rows>-l<L>.u32: the prompt's 3584 and 3125 rows), else a seeded routing (`routing=synthetic`). Arms
-//!   mcg2 and mul1_2 (the served texts), then mul1_2_t<v> for each MUL1 t route TURBOEXL3_HY4F_TIME_T1V lists
-//!   (`Config.decode_t1v`; none by default).
+//!   mcg2 and mul1_2 (the served texts: MUL1 on the subnormal byte sums, `Config.decode_t1s`).
 //! Per (family, arm, rows): `batch_us` = one evaluation of every copy's call, divided by the calls (the GPU overlaps
 //! independent launches: a throughput bound), and `serial_us` = the median of each call evaluated alone (as hy4f's
 //! HY4F_PROFILE stages run, the evaluation floor `floor_us` included and printed), min over `rounds`; the call's bytes
@@ -396,24 +395,13 @@ fn timeRouted(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, p
         try g.evalAll(&.{ x, sc });
         const dmean = @as(f64, @floatFromInt(dsum)) / @as(f64, @floatFromInt(layers));
         std.debug.print("TURBOEXL3_HY4F_TIME_ROUTES rows={d} layers={d} routing={s} distinct_mean={d:.2}\n", .{ rows, layers, if (real) "real" else "synthetic", dmean });
-        // the served arms, then MUL1 on each t route TURBOEXL3_HY4F_TIME_T1V names (`Config.decode_t1v`; none by default)
-        var tbuf: [config.decode_t1v_routes]u32 = undefined;
-        const t1v_l: []const u32 = if (std.c.getenv("TURBOEXL3_HY4F_TIME_T1V") != null) envList("TURBOEXL3_HY4F_TIME_T1V", &.{}, &tbuf) else &.{};
-        const served_cfg = config.get().*;
-        defer config.configure(served_cfg) catch unreachable;
-        for (0..2 + t1v_l.len) |ai| {
-            const arm: Arm = if (ai == 0) .{ .name = "mcg2", .dec = .mcg, .k = 2 } else .{ .name = "mul1_2", .dec = .mul1, .k = 2 };
-            var cfg = served_cfg;
-            if (ai >= 2) cfg.decode_t1v = @as(u8, @intCast(t1v_l[ai - 2]));
-            try config.configure(cfg);
+        for ([_]Arm{ .{ .name = "mcg2", .dec = .mcg, .k = 2 }, .{ .name = "mul1_2", .dec = .mul1, .k = 2 } }) |arm| {
             root.releaseEngines();
             const t = try timeCalls(g, a, layers, RoutedCtx{ .s = s, .x = x, .banks = banks, .inds = inds, .sc = sc, .dec = arm.dec }, routedCall);
             var eb: [64]u8 = undefined;
             const extra = std.fmt.bufPrint(&eb, " distinct_mean={d:.2} routing={s}", .{ dmean, if (real) "real" else "synthetic" }) catch "";
-            var nb: [24]u8 = undefined;
-            const name = if (ai >= 2) (std.fmt.bufPrint(&nb, "mul1_2_t{d}", .{t1v_l[ai - 2]}) catch arm.name) else arm.name;
             const wf: f64 = @floatFromInt(width);
-            report("routed", name, k, rows, layers, t, dmean * expert_bytes, 2.0 * 3.0 * @as(f64, @floatFromInt(rows * top_k)) * wf * wf, floor_us, extra);
+            report("routed", arm.name, k, rows, layers, t, dmean * expert_bytes, 2.0 * 3.0 * @as(f64, @floatFromInt(rows * top_k)) * wf * wf, floor_us, extra);
         }
     }
 }

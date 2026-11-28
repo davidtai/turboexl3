@@ -24,7 +24,6 @@ const ks = @import("sdk").kernel_launch;
 const format = @import("format.zig");
 const lane = @import("lane.zig");
 const sources = @import("sources.zig");
-const config = @import("config.zig");
 
 pub const Geometry = struct {
     hidden: u32,
@@ -303,31 +302,21 @@ pub fn newXKernels() !struct { gu: mlx.mlx_fast_metal_kernel, down: mlx.mlx_fast
     return .{ .gu = gu, .down = dn };
 }
 
-/// MUL1's routes from a codeword to its byte sum t for the routed decode GEMVs (`Config.decode_t1v`; lane/helpers.metal's
-/// EXL3_T1V, 3 the served one): entry v is route v's define file. Every route gives the same exact t, so the GEMVs' words.
-pub const t1v_defs = [_][:0]const u8{
-    @embedFile("kernels/decode/t1v/t0.metal"), @embedFile("kernels/decode/t1v/t1.metal"),  @embedFile("kernels/decode/t1v/t2.metal"),
-    @embedFile("kernels/decode/t1v/t3.metal"), @embedFile("kernels/decode/t1v/t4.metal"),  @embedFile("kernels/decode/t1v/t5.metal"),
-    @embedFile("kernels/decode/t1v/t6.metal"), @embedFile("kernels/decode/t1v/t7.metal"),  @embedFile("kernels/decode/t1v/t8.metal"),
-    @embedFile("kernels/decode/t1v/t9.metal"), @embedFile("kernels/decode/t1v/t10.metal"), @embedFile("kernels/decode/t1v/t11.metal"),
-    @embedFile("kernels/decode/t1v/t12.metal"), @embedFile("kernels/decode/t1v/t13.metal"), @embedFile("kernels/decode/t1v/t14.metal"),
-    @embedFile("kernels/decode/t1v/t15.metal"), @embedFile("kernels/decode/t1v/t16.metal"), @embedFile("kernels/decode/t1v/t17.metal"),
-    @embedFile("kernels/decode/t1v/t18.metal"), @embedFile("kernels/decode/t1v/t19.metal"), @embedFile("kernels/decode/t1v/t20.metal"),
-};
+/// The routed MUL1 decode's byte sums as subnormal halves (`Config.decode_t1s`; lane/helpers.metal's EXL3_T1V 16): t
+/// 2^-24, the GEMVs' sums times 2^24 before the fold, the same words as route 3's texts.
+pub const t1s_def = @embedFile("kernels/decode/t1v/t16.metal");
 /// helpers.metal's EXL3_T1V_RED 1 (the tests' red check only: route 3's t plus 1 at every odd codeword)
 pub const t1v_red = @embedFile("kernels/decode/t1v/red.metal");
-comptime {
-    if (t1v_defs.len != config.decode_t1v_routes) @compileError("config.decode_t1v_routes is not t1v_defs.len");
-}
 
-/// The routed decode's MUL1 GEMVs on t route v: form 9's one-row gate|up launch (gu8) and the x texts' gate|up and down
-/// GEMVs (`text_gu3x`, `text_down3x`), each the served kernel's text after route v's define, named
-/// `<served name>_t<v>` (`_t<v>red` for the red check). The caller frees all three (`freeKernel`).
-pub const T1vKernels = struct { gu8: mlx.mlx_fast_metal_kernel, gu: mlx.mlx_fast_metal_kernel, down: mlx.mlx_fast_metal_kernel };
+/// The routed MUL1 decode's GEMVs (`Config.decode_t1s`): form 9's one-row gate|up launch (gu8) and the x texts' gate|up
+/// and down GEMVs (`text_gu3x`, `text_down3x`), each the served kernel's text after `t1s_def`, named `<served name>_t16`;
+/// with `red`, after `t1v_red` alone (route 3 plus the planted fault), named `<served name>_red`. The caller frees all
+/// three (`freeKernel`).
+pub const T1sKernels = struct { gu8: mlx.mlx_fast_metal_kernel, gu: mlx.mlx_fast_metal_kernel, down: mlx.mlx_fast_metal_kernel };
 
-fn t1vKernelsAt(comptime v: usize, comptime red: u1) !T1vKernels {
-    const def: [:0]const u8 = comptime if (red == 1) t1v_defs[v] ++ t1v_red else t1v_defs[v];
-    const sfx = comptime std.fmt.comptimePrint("_t{d}{s}", .{ v, if (red == 1) "red" else "" });
+fn t1sKernelsAt(comptime red: bool) !T1sKernels {
+    const def: [:0]const u8 = comptime if (red) t1v_red else t1s_def;
+    const sfx = comptime if (red) "_red" else "_t16";
     const n_gu8: [:0]const u8 = comptime "turboexl3_gu8" ++ sfx;
     const n_gu: [:0]const u8 = comptime xName("gu3", 0) ++ sfx;
     const n_dn: [:0]const u8 = comptime xName("down3", 0) ++ sfx;
@@ -341,12 +330,9 @@ fn t1vKernelsAt(comptime v: usize, comptime red: u1) !T1vKernels {
     return .{ .gu8 = gu8, .gu = gu, .down = dn };
 }
 
-/// `t1vKernelsAt` at a runtime route (`red`: the tests' red check)
-pub fn newT1vKernels(v: u8, red: bool) !T1vKernels {
-    inline for (0..t1v_defs.len) |cv| {
-        if (v == cv) return if (red) t1vKernelsAt(cv, 1) else t1vKernelsAt(cv, 0);
-    }
-    return error.BadExl3Shape;
+/// `t1sKernelsAt` (`red`: the tests' red check)
+pub fn newT1sKernels(red: bool) !T1sKernels {
+    return if (red) t1sKernelsAt(true) else t1sKernelsAt(false);
 }
 
 /// Whether a geometry's tile word offsets within one expert fit the x texts' 32-bit index (`Config.decode_iop`)
