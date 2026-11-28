@@ -142,7 +142,8 @@ template <uint N, uint WMASK, uint M, int IR> inline uint exl3_tile_cw(thread co
 // Routes 16 to 20 return t 2^-24 (EXL3_T1V_SCALED): the pair sums read as subnormal halves (exponent 0: p 2^-24, exact,
 // no constant to add or subtract), so the GEMVs' f32 sums are the served sums times 2^-24 exactly (every term a multiple
 // of 2^-48, far above f32's normal floor) and the GEMVs multiply them by 2^24 before the fold (EXL3_T1V_SCALE): the
-// served words. 16 bs in three integer steps (as 12), its halves widened and added; 17 bs as route 3 (and, shift, and,
+// served words; so only a kernel that applies EXL3_T1V_SCALE (gu8's and the x texts' routed GEMVs, `decode.t1v_defs`) may take
+// them. 16 bs in three integer steps (as 12), its halves widened and added; 17 bs as route 3 (and, shift, and,
 // add), the same halves; 18 bs as 16, its halves added as 16-bit integers (<= 1020: still a subnormal) and widened.
 // 19 skips bs: rr's even and odd bytes as two subnormal half2s (rr & 0x00FF00FF, (rr >> 8) & 0x00FF00FF), the four
 // widened and added in f32; 20 the same with the two half2s added in half first (subnormal sums below 2^-14: exact).
