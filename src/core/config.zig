@@ -64,6 +64,10 @@ pub const Config = struct {
     /// 1020 (c = 510: the texts GLM-5.3-Flash serves, half a unit of t high on average) or 1019 (c = 509.5, centered: the
     /// texts' `_c` variants, the center a template argument). int8_center.zig pins both over every codeword.
     pf_int8_c2: u16 = 1020,
+    /// The red checks' planted fault in the MCG int8 GEMMs, routed and trunk (`prefill.Options.int8_fault`, trunk_q8.zig's
+    /// I8F; tests only, outputs wrong): their epilogue rebuilds at a scale 127 / 120 off. Needs `pf_int8` or
+    /// `pf_trunk_int8`
+    pf_int8_fault: bool = false,
     /// A dense linear's prefill rows on int8 at the host's shapes (`trunk_q8.shapes`; lossy): `Dense.linearOn`'s matmul
     /// path as trunk_q8.zig's int8 prepare (one scale a row), int8 decode and int8 GEMM with the finish, on MUL1 packs on the
     /// NAX path; false (or a shape the host did not name) the chain.
@@ -174,7 +178,7 @@ pub const Config = struct {
         return std.mem.indexOfScalar(u8, &forms, c.decode_form) != null and
             std.mem.indexOfScalar(u32, &spts, c.shared_spt) != null and c.pf_alay <= 2 and c.pf_int8 <= 2 and
             (c.pf_int8_c2 == 1020 or c.pf_int8_c2 == 1019) and (!c.pf_trunk_int8_inner or c.pf_trunk_int8) and
-            (c.pf_defer_affine or c.pf_int8 == 0) and
+            (c.pf_defer_affine or c.pf_int8 == 0) and (!c.pf_int8_fault or c.pf_int8 != 0 or c.pf_trunk_int8) and
             (c.banked_group == 2 or c.banked_group == 4) and (!c.banked_m3 or c.banked_group == 4) and
             (!c.banked_ptg or c.banked_group == 4) and
             c.banked_variant_gu < banked_variants and c.banked_variant_dn < banked_variants and

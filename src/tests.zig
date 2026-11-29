@@ -16,6 +16,7 @@ comptime {
     _ = @import("core/pgemm.zig");
     _ = @import("core/trunk_q8.zig");
     _ = @import("core/int8_center.zig");
+    _ = @import("core/int8_mcg.zig");
     _ = @import("core/prefill.zig");
     _ = @import("models/qwen38/decb.zig");
     _ = @import("models/qwen38/attn_io.zig");
@@ -72,6 +73,8 @@ comptime {
     _ = @import("models/hy4f/rms.zig");
     _ = @import("models/hy4f/hy4f_test.zig");
     _ = @import("models/hy4f/time_test.zig");
+    _ = @import("models/hy4f/int8.zig");
+    _ = @import("models/hy4f/hy4f_int8_test.zig");
     _ = @import("models/glm53f/api.zig");
     _ = @import("models/glm53f/glm53f_test.zig");
     _ = @import("models/glm53f/routed_test.zig");

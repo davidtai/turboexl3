@@ -92,9 +92,9 @@ const ks = sdk.kernel_launch;
 
 const testing = std.testing;
 
-const width: u32 = 1536;
-const experts: u32 = 512;
-const top_k: u32 = 16;
+pub const width: u32 = 1536;
+pub const experts: u32 = 512;
+pub const top_k: u32 = 16;
 const limit: u32 = 10;
 const routed_scale: f32 = 3.998;
 const sigma: f32 = 8;
@@ -103,14 +103,14 @@ const sigma: f32 = 8;
 /// tests always ran (routed K1 to K4, every trunk linear and the head K6). `mul1`: turboderp's sc_2.00bpw pack
 /// (turboderp/Hy4-flash-exl3, its shard headers): routed K2 on every MoE layer; attention q_a, q_b, kv_a, linear_gate,
 /// o_proj, the latent MoE's routed_expert_down / up and the shared expert K6; layer 0's dense MLP and the head K4.
-const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, dense_k: u32, head_k: u32 };
-const packs = [_]Pack{
+pub const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, dense_k: u32, head_k: u32 };
+pub const packs = [_]Pack{
     .{ .name = "mcg", .dec = .mcg, .routed_n = &.{ 16, 32, 48, 64 }, .dense_k = 6, .head_k = 6 },
     .{ .name = "mul1", .dec = .mul1, .routed_n = &.{32}, .dense_k = 4, .head_k = 4 },
 };
 /// The pack a GPU test's body runs at (`eachPack` sets both; the CPU tests read the first pack's)
-var pack: *const Pack = &packs[0];
-var dec: format.Decode = .mcg;
+pub var pack: *const Pack = &packs[0];
+pub var dec: format.Decode = .mcg;
 
 /// The pack's K for a trunk linear in -> out: layer 0's dense MLP (3072 -> 13824, 13824 -> 3072) at `dense_k`, the head
 /// at `head_k`, every other trunk linear K6
@@ -121,14 +121,14 @@ fn kOf(in: u32, out: u32) u32 {
 }
 
 /// The other codebook (a red check: the reference decoded under it must miss)
-fn otherDec() format.Decode {
+pub fn otherDec() format.Decode {
     return .{ .codebook = if (dec.codebook == .mcg) .mul1 else .mcg };
 }
 
 /// A GPU test's body once per pack in `packs` (TURBOEXL3_HY4F_CB narrows: "mcg", "mul1", comma-separated), `pack` and
 /// `dec` set for it and a TURBOEXL3_HY4F_PACK line before it; every pack runs and the first failure is returned (a skip
 /// returns at once). The first pack's again after.
-fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
+pub fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
     defer {
         pack = &packs[0];
         dec = packs[0].dec;
@@ -167,7 +167,7 @@ fn bfExact(v: f32) f32 {
     return @bitCast(@as(u32, support.bf16Bits(v)) << 16);
 }
 
-fn envList(name: [*:0]const u8, default: []const u32, buf: []u32) []const u32 {
+pub fn envList(name: [*:0]const u8, default: []const u32, buf: []u32) []const u32 {
     const v = std.c.getenv(name) orelse return default;
     var n: usize = 0;
     var it = std.mem.splitScalar(u8, std.mem.span(v), ',');
@@ -214,7 +214,7 @@ test "turboexl3 hy4f: the routed geometry (1536 x 1536, 512 experts, top-16, lim
     }
 }
 
-fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
+pub fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
     const E = ci(b.experts);
     const ht = ci(b.hidden / 16);
     const it = ci(b.inter / 16);
@@ -228,12 +228,12 @@ fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
 
 /// One call's operands: x [rows, width] bf16 values, each row's top-16 distinct experts (row 0 takes the last expert) and
 /// positive bf16-exact weights summing to 3.998 before rounding, as Hy4's router hands them.
-const Call = struct {
+pub const Call = struct {
     x: []f32,
     slots: []u32,
     scores: []f32,
 
-    fn make(a: std.mem.Allocator, rnd: std.Random, rows: u32) !Call {
+    pub fn make(a: std.mem.Allocator, rnd: std.Random, rows: u32) !Call {
         const c: Call = .{ .x = try a.alloc(f32, rows * width), .slots = try a.alloc(u32, rows * top_k), .scores = try a.alloc(f32, rows * top_k) };
         for (c.x) |*v| v.* = bfExact(sigma * rnd.floatNorm(f32));
         for (0..rows) |r| {
@@ -255,7 +255,7 @@ const Call = struct {
         return c;
     }
 
-    fn deinit(c: *Call, a: std.mem.Allocator) void {
+    pub fn deinit(c: *Call, a: std.mem.Allocator) void {
         a.free(c.x);
         a.free(c.slots);
         a.free(c.scores);
@@ -263,7 +263,7 @@ const Call = struct {
 };
 
 /// `root.moeSwiglu` at limit 10 `silu_out` over the call's first `rows` rows, x in `dt`, y as f32 into `out`.
-fn moeRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, dt: mlx.mlx_dtype, out: []f32) !void {
+pub fn moeRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, dt: mlx.mlx_dtype, out: []f32) !void {
     const m = g.mark();
     defer g.resetTo(m);
     const x3 = try g.astype(try g.hostArray(std.mem.sliceAsBytes(c.x[0 .. rows * width]), &.{ 1, ci(rows), ci(width) }, .float32), dt);
@@ -2861,7 +2861,7 @@ fn occRows(g: *G, s: mlx.mlx_stream, rb: root.Bank, c: *const Call, rows: u32, o
     try moeRows(g, s, rb, c, rows, .bfloat16, out);
 }
 
-fn wordsApart(x: []const f32, y: []const f32) usize {
+pub fn wordsApart(x: []const f32, y: []const f32) usize {
     var n: usize = 0;
     for (x, y) |u, v| n += @intFromBool(@as(u32, @bitCast(u)) != @as(u32, @bitCast(v)));
     return n;
