@@ -2993,3 +2993,91 @@ fn gpuT1s() anyerror!void {
     }
     try testing.expectEqual(@as(usize, 0), failed);
 }
+
+// The resident trunk at the gate's served pair (the hy4f model plugin's HY4F_PF_RESIDENT_WHAT: linear_gate's and
+// o_proj's W_hat kept, `dense.residentArm`): `gate.linearGateMulPrep`, then o_proj from its prepared rows
+// (`root.linearOnPrepared`), pg2 on the served table, against the per-call path (`dense.resident_bypass`, the table
+// armed): every word, at both linear_gate widths, 3584, 3125 and 31 rows, x bf16; the kept arrays served the calls
+// (reuses counted; at 31 rows the register path decodes no W_hat). Red: o_proj on another trellis moves the words.
+// Lines: TURBOEXL3_HY4F_RESWHAT, TURBOEXL3_HY4F_RESWHAT_RED, TURBOEXL3_HY4F_RESWHAT_DONE.
+test "turboexl3 gpu hy4f resident what: linear_gate's and o_proj's kept W_hat (dense.residentArm) give the per-call path's words at the gate's prep pair and o_proj from it, both widths, 3584, 3125 and 31 rows, MCG and MUL1, pg2 on; another o_proj trellis moves them (TURBOEXL3_GPU=1)" {
+    try eachPack(gpuResidentWhat);
+}
+
+fn gpuResidentWhat() anyerror!void {
+    _ = std.c.getenv("TURBOEXL3_GPU") orelse return error.SkipZigTest;
+    root.releaseEngines();
+    defer root.releaseEngines();
+    const s = mlx.mlx_default_gpu_stream_new();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const a = std.heap.page_allocator;
+    var g = try G.init(a, s);
+    defer g.deinit();
+    const saved = pg2Save();
+    defer pg2Restore(saved);
+    hy4f_pg2.serve(true);
+    defer dense.residentRelease();
+    defer dense.resident_bypass.get().* = false;
+    var prng = std.Random.DefaultPrng.init(0x52455357);
+    const rnd = prng.random();
+    var lines: usize = 0;
+    var failed: usize = 0;
+    for (gate_cases) |c| {
+        defer _ = mlx.mlx_clear_cache();
+        const cm = g.mark();
+        defer g.resetTo(cm);
+        const dim = c.heads * gate_vh;
+        const gp = try gateProj(a, &g, rnd, gate_in, dim);
+        const op = try gateProj(a, &g, rnd, dim, gate_in);
+        const op2 = try gateProj(a, &g, rnd, dim, gate_in);
+        try dense.residentArm(&.{ gp.trellis, op.trellis }, &.{ dense.residentBytesOf(mlx.getShape(gp.trellis)), dense.residentBytesOf(mlx.getShape(op.trellis)) });
+        for (prep_rows) |rows| {
+            const rm = g.mark();
+            defer g.resetTo(rm);
+            const no: usize = @as(usize, rows) * gate_in;
+            const xh = try a.alloc(f32, @as(usize, rows) * gate_in);
+            defer a.free(xh);
+            for (xh) |*v| v.* = bfExact(rnd.floatNorm(f32));
+            const oh = try a.alloc(f32, @as(usize, rows) * dim);
+            defer a.free(oh);
+            for (oh) |*v| v.* = rnd.floatNorm(f32);
+            const x = try g.astype(try g.hostArray(std.mem.sliceAsBytes(xh), &.{ 1, ci(rows), ci(gate_in) }, .float32), .bfloat16);
+            const o_rows = try g.hostArray(std.mem.sliceAsBytes(oh), &.{ 1, ci(rows), ci(c.heads), ci(gate_vh) }, .float32);
+            const yw = try a.alloc(f32, no);
+            defer a.free(yw);
+            const yg = try a.alloc(f32, no);
+            defer a.free(yg);
+            const xpw = blk: {
+                dense.resident_bypass.get().* = true;
+                defer dense.resident_bypass.get().* = false;
+                const xp = try g.adopt(try gate.linearGateMulPrep(s, x, gp, o_rows, .flat, op, dec, .bfloat16));
+                _ = try g.hostF32(try g.astype(try g.adopt(try root.linearOnPrepared(s, xp, op, dec, .bfloat16)), .float32), yw);
+                break :blk xp;
+            };
+            const s0 = dense.residentStats();
+            const r0 = s0.reuses;
+            const xp = try g.adopt(try gate.linearGateMulPrep(s, x, gp, o_rows, .flat, op, dec, .bfloat16));
+            _ = try g.hostF32(try g.astype(try g.adopt(try root.linearOnPrepared(s, xp, op, dec, .bfloat16)), .float32), yg);
+            const st = dense.residentStats();
+            const n = wordsApart(yg, yw);
+            // the matmul path's two dequantize calls each served by the table: kept now (the first call) or reused;
+            // 31 rows take the register path, which decodes no W_hat
+            const served: u64 = (st.reuses - r0) + (st.kept - s0.kept);
+            const ok = n == 0 and served == @as(u64, if (rows != 31) 2 else 0);
+            lines += 1;
+            failed += @intFromBool(!ok);
+            std.debug.print("TURBOEXL3_HY4F_RESWHAT cb={s} {s} {d}->{d}->{d} K{d} rows={d} act=bf16 pg2_table=served against=per-call kept={d} reuses={d}->{d} o_proj_differing={d}/{d} {s}\n", .{ pack.name, c.name, gate_in, dim, gate_in, kOf(gate_in, dim), rows, st.kept, r0, st.reuses, n, no, if (ok) "PASS" else "FAIL" });
+            if (rows != 3584) continue;
+            _ = try g.hostF32(try g.astype(try g.adopt(try root.linearOnPrepared(s, xpw, op2, dec, .bfloat16)), .float32), yg);
+            const r = wordsApart(yg, yw);
+            lines += 1;
+            failed += @intFromBool(r == 0);
+            std.debug.print("TURBOEXL3_HY4F_RESWHAT_RED cb={s} {s} rows={d} o_proj on another trellis moved={d}/{d} (must be > 0) {s}\n", .{ pack.name, c.name, rows, r, no, if (r > 0) "PASS" else "FAIL" });
+        }
+        dense.residentRelease();
+    }
+    const want_lines = gate_cases.len * (prep_rows.len + 1);
+    std.debug.print("TURBOEXL3_HY4F_RESWHAT_DONE cb={s} lines={d}/{d} failed={d} {s}\n", .{ pack.name, lines, want_lines, failed, if (failed == 0 and lines == want_lines) "PASS" else "FAIL" });
+    try testing.expectEqual(want_lines, lines);
+    try testing.expectEqual(@as(usize, 0), failed);
+}
