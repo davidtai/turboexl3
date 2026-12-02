@@ -124,22 +124,42 @@ template <uint N, uint WMASK, uint M, int IR> inline uint exl3_tile_cw(thread co
 }
 // MUL1's codeword as its byte sum t in [0, 1020]: the decoded weight is A t + C with A = half 0x1EEE and
 // C = 1024 A + half 0xC931 = -3.453125, both exact in f32, so a GEMV can sum x t and apply A and C once per output.
-// EXL3_T1V (default 3, the fastest with EXL3_R64) picks how the two pair sums bs = (b0 + b1) | (b2 + b3) << 16 become t, every variant the same exact value:
-// 0 a 32-bit multiply by 0x10001 and an integer-to-float convert; 1 a shift and add instead of the multiply; 2 the
-// multiply, then the half 1024 + t (0x6400 + t: ulp 1 on [1024, 2048)) converted and 1024 subtracted; 3 shift and add,
-// then the half route (no 32-bit multiply after the hash, no integer convert); 4 (hw2) both pair sums as one half2 at
-// once (bs + 0x64006400: 1024 + each pair's sum, no carry between the halves), widened, added and 2048 subtracted (every
-// step on integers below 2^24: exact)
+// EXL3_T1V (default 3, the fastest with EXL3_R64) picks how the two pair sums bs = (b0 + b1) | (b2 + b3) << 16 become t, every route the same exact value:
+// 0 a 32-bit multiply by 0x10001 and an integer-to-float convert; 1 a shift and add instead of the multiply; 3 shift and
+// add, then the half 1024 + t (0x6400 + t: ulp 1 on [1024, 2048)) converted and 1024 subtracted (no 32-bit multiply after
+// the hash, no integer convert); 4 (hw2) both pair sums as one half2 at once (bs + 0x64006400: 1024 + each pair's sum, no
+// carry between the halves), widened, added and 2048 subtracted (every step on integers below 2^24: exact). 0, 1 and 4
+// are the DeepSeek banked GEMVs' and DEC-ONE's t0, t1 and t4 texts.
+// Route 16 (EXL3_T1V_SCALED; the routed MUL1 decode, `Config.decode_t1s`) returns t 2^-24: bs in three integer steps,
+// bs = rr - 255 ((rr >> 8) & 0x00FF00FF) (one multiply-add in place of a mask and an add), its two pair sums read as
+// subnormal halves (exponent 0: p 2^-24, exact, no constant to add or subtract), widened and added. The GEMVs' f32 sums
+// are then the route-3 sums times 2^-24 exactly (every term a multiple of 2^-48, far above f32's normal floor) and the
+// GEMVs multiply them by 2^24 before the fold (EXL3_T1V_SCALE): the same words. So only a kernel that applies
+// EXL3_T1V_SCALE (gu8's and the x texts' routed GEMVs, `decode.newT1sKernels`) may take it.
+// EXL3_T1V_RED 1 (tests only: the red check) returns route 3's t plus 1 at every odd codeword.
 #ifndef EXL3_T1V
 #define EXL3_T1V 3
+#endif
+#ifndef EXL3_T1V_RED
+#define EXL3_T1V_RED 0
+#endif
+#if EXL3_T1V == 16 && EXL3_T1V_RED == 0
+#define EXL3_T1V_SCALED 1
+#define EXL3_T1V_SCALE 16777216.0f
+#else
+#define EXL3_T1V_SCALED 0
 #endif
 inline float exl3_mul1_t(uint cw) {
   const uint rr = cw * 0x83DCD12Du;
   const uint bs = (rr & 0x00FF00FFu) + ((rr >> 8u) & 0x00FF00FFu);
-#if EXL3_T1V == 1
+#if EXL3_T1V_RED == 1
+  return (float(as_type<half>(ushort(bs + (bs >> 16u) + 0x6400u))) - 1024.0f) + float(cw & 1u);
+#elif EXL3_T1V == 16
+  (void)bs;
+  const half2 h = as_type<half2>(rr - 255u * ((rr >> 8u) & 0x00FF00FFu));
+  return float(h.x) + float(h.y);
+#elif EXL3_T1V == 1
   return float((bs + (bs >> 16u)) & 0xFFFFu);
-#elif EXL3_T1V == 2
-  return float(as_type<half>(ushort((bs * 0x00010001u + 0x64000000u) >> 16u))) - 1024.0f;
 #elif EXL3_T1V == 3
   return float(as_type<half>(ushort(bs + (bs >> 16u) + 0x6400u))) - 1024.0f;
 #elif EXL3_T1V == 4
@@ -155,8 +175,6 @@ inline half exl3_mul1_th(uint cw) {
   const uint bs = (rr & 0x00FF00FFu) + ((rr >> 8u) & 0x00FF00FFu);
 #if EXL3_T1V == 1
   return static_cast<half>((bs + (bs >> 16u)) & 0xFFFFu);
-#elif EXL3_T1V == 2
-  return as_type<half>(ushort((bs * 0x00010001u + 0x64000000u) >> 16u)) - half(1024.0h);
 #elif EXL3_T1V == 3 || EXL3_T1V == 4
   return as_type<half>(ushort(bs + (bs >> 16u) + 0x6400u)) - half(1024.0h);
 #else

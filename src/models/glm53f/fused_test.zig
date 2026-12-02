@@ -1245,7 +1245,7 @@ fn pfI8Restore(saved: root.config.Config) void {
     root.configure(saved) catch unreachable;
 }
 
-test "turboexl3 glm53f prefill int8 options: int8 1 or 2 rides the 128-row tiles on the deferred MUL1 map, the mixed outputs at their sorted positions, beside the size classes" {
+test "turboexl3 glm53f prefill int8 options: int8 1 or 2 rides the 128-row tiles on the deferred MUL1 map (a MUL1 engine refuses it without), the mixed outputs at their sorted positions, beside the size classes" {
     const t = testing;
     const served: prefill.Options = .{ .bm = 64, .small = .mixed, .dbuf = true, .unroll = true, .fragb = true, .intr = true, .defer_affine = true, .ncb = 4, .sintr = true, .froute = true, .alay = 2, .t128 = true };
     try t.expect(served.valid() and served.int8 == 0);
@@ -1258,7 +1258,9 @@ test "turboexl3 glm53f prefill int8 options: int8 1 or 2 rides the 128-row tiles
         try t.expect(!z.valid());
         var d = o;
         d.defer_affine = false;
-        try t.expect(!d.valid());
+        // the deferred map's rule is a MUL1 geometry's (an MCG one runs its own int8 GEMMs): the engine refuses it there
+        try t.expect(d.valid());
+        try t.expectError(error.BadExl3Shape, prefill.Prefill.init(.{ .hidden = 1024, .inter = 512, .topk = 8, .experts = 64, .rate = format.Rate.fromN(32).?, .dec = .mul1 }, d));
         var q = o;
         q.t128 = false;
         try t.expect(!q.valid());

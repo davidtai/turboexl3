@@ -13,7 +13,10 @@
 //!   routed int8 GEMM's epilogue at one scale a row) staged in threadgroup memory, then the finish y = f16(H128(f16(z)) svh)
 //!   per (row, 128-column block), pg2's statements.
 //! A row's y depends on its own row alone (the prepare is per row and the sums exact), so rows split across calls give
-//! the one call's bytes. MUL1 packs on the NAX path; out a multiple of `bn`, in of 128.
+//! the one call's bytes. MUL1 and MCG packs on the NAX path; out a multiple of `bn`, in of 128. On MCG (Hy4-flash's packs)
+//! the decode and the GEMMs compile the same texts under `prefill.header_i8m` (an MCG codeword's weight as int8
+//! rint(w 127 / 3.94921875), int8_mcg.zig), each GEMM with its halves' store gemm_1_epm (z = EXL3PF_Q8M_S sx (xq . wq):
+//! one scale, no offset) in gemm_1_2's place, at the one center (`Config.pf_int8_c2` 1020; `takes` declines another).
 //!
 //! The inner products a host splits off `linear` (`Config.pf_trunk_int8_inner`, with `pf_trunk_int8`, at the same shapes:
 //! `Dense.innerOf` and `innerOn` on the matmul path, the row pieces, ATTN-IN's and ATTN-OUT's GEMMs) take the same int8
@@ -28,6 +31,7 @@ const mlx = sdk.mlx;
 const ks = sdk.kernel_launch;
 const config = @import("config.zig");
 const decode = @import("decode.zig");
+const format = @import("format.zig");
 const dense = @import("dense.zig");
 const pgemm = @import("pgemm.zig");
 const prefill = @import("prefill.zig");
@@ -67,6 +71,9 @@ pub const gemm_1_1 = @embedFile("kernels/trunk_q8/gemm_1_1.metal");
 pub const gemm_1_2 = @embedFile("kernels/trunk_q8/gemm_1_2.metal");
 pub const gemm_1_3 = @embedFile("kernels/trunk_q8/gemm_1_3.metal");
 pub const gemm_1_epc = @embedFile("kernels/trunk_q8/gemm_1_epc.metal");
+/// MCG's halves' store (the module notes; the I8F template plants the red checks' fault, `Config.pf_int8_fault`)
+pub const gemm_1m = gemm_1_1 ++ gemm_1_epm ++ gemm_1_3;
+pub const gemm_1_epm = @embedFile("kernels/trunk_q8/gemm_1_epm.metal");
 
 pub const text_prep: [:0]const u8 = sentinel(prep_1 ++ dense.prep_2 ++ prep_2);
 pub const text_dequant: [:0]const u8 = sentinel(dense.dequant_1 ++ dequant_2);
@@ -78,6 +85,9 @@ pub const text_prep_p: [:0]const u8 = sentinel(prep_1 ++ prep_2_1 ++ prep_p_h ++
 /// The GEMM to the inner product z half [M, N] (no finish), at 510 and at the center QC2 / 2
 pub const text_inner: [:0]const u8 = sentinel(gemm_1 ++ inner_2);
 pub const text_inner_c: [:0]const u8 = sentinel(gemm_1c ++ inner_2);
+/// MCG's GEMM and inner GEMM (`prefill.header_i8m`)
+pub const text_gemm_m: [:0]const u8 = sentinel(gemm_1m ++ pgemm.fused_2);
+pub const text_inner_m: [:0]const u8 = sentinel(gemm_1m ++ inner_2);
 
 const prep_in = [_][*:0]const u8{ "x", "suh" };
 const prep_out = [_][*:0]const u8{ "xq", "sx", "xsum" };
@@ -123,6 +133,13 @@ const Kernels = struct {
     inner_c: mlx.mlx_fast_metal_kernel,
 };
 const kernel_cache = Global(?Kernels, "trunk_q8_kernels", null);
+/// MCG's decode, GEMM and inner GEMM (`prefill.header_i8m`): the prepares are `Kernels`' (codebook-free)
+const KernelsM = struct {
+    dequant: mlx.mlx_fast_metal_kernel,
+    gemm: mlx.mlx_fast_metal_kernel,
+    inner: mlx.mlx_fast_metal_kernel,
+};
+const kernel_cache_m = Global(?KernelsM, "trunk_q8_kernels_m", null);
 const kernel_lock = Global(std.atomic.Value(u32), "trunk_q8_kernel_lock", std.atomic.Value(u32).init(0));
 
 /// The kernels, made on first use and kept for the process (pgemm's kernel's lifetime); MLX compiles a kernel's library at
@@ -149,11 +166,27 @@ fn kernels() !Kernels {
     return k;
 }
 
-/// Whether `d`'s prefill rows on its matmul path take int8: the switch on, the NAX path, MUL1, its (in, out) one of the
-/// host's shapes, out a multiple of `bn` and in of 128
+/// MCG's kernels, made on first use and kept for the process (`kernels`' lock)
+fn kernelsM() !KernelsM {
+    while (kernel_lock.get().*.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer kernel_lock.get().*.store(0, .release);
+    if (kernel_cache_m.get().*) |k| return k;
+    const d = ks.newKernel("turboexl3_trunk_q8_dequant_m", &dequant_in, &dequant_out, text_dequant, prefill.header_i8m, true) orelse return error.KernelCreateFailed;
+    errdefer decode.freeKernel(d);
+    const g = ks.newKernel("turboexl3_trunk_q8_gemm_m", &gemm_in, &gemm_out, text_gemm_m, prefill.header_i8m, true) orelse return error.KernelCreateFailed;
+    errdefer decode.freeKernel(g);
+    const gi = ks.newKernel("turboexl3_trunk_q8_inner_m", &inner_in, &inner_out, text_inner_m, prefill.header_i8m, true) orelse return error.KernelCreateFailed;
+    const k: KernelsM = .{ .dequant = d, .gemm = g, .inner = gi };
+    kernel_cache_m.get().* = k;
+    return k;
+}
+
+/// Whether `d`'s prefill rows on its matmul path take int8: the switch on, the NAX path, MUL1 (or MCG at the one center,
+/// `Config.pf_int8_c2` 1020), its (in, out) one of the host's shapes, out a multiple of `bn` and in of 128
 pub fn takes(d: *const dense.Dense) bool {
     const c = config.get();
-    if (!c.pf_trunk_int8 or !c.nax or d.shape.dec.codebook != .mul1) return false;
+    if (!c.pf_trunk_int8 or !c.nax) return false;
+    if (d.shape.dec.codebook == .mcg and c.pf_int8_c2 != 1020) return false;
     if (d.shape.out % bn != 0 or d.shape.in % 128 != 0) return false;
     const list = shapes.get().* orelse return false;
     for (list) |sh| if (names(sh, d.shape.in, d.shape.out, d.shape.rate.n)) return true;
@@ -176,11 +209,13 @@ pub fn padRows(rows: usize) usize {
     return (rows + bm - 1) / bm * bm;
 }
 
-/// The int8 prepared rows of one call (`prepare`); the caller frees them
+/// The int8 prepared rows of one call (`prepare`); the caller frees them. `cb`: the linear's codebook, which picks the
+/// GEMMs (`gemm`, `gemmInner`)
 pub const Act = struct {
     xq: A,
     sx: A,
     xsum: A,
+    cb: format.Codebook = .mul1,
 
     pub fn deinit(a: Act) void {
         for ([_]A{ a.xq, a.sx, a.xsum }) |x| _ = mlx.mlx_array_free(x);
@@ -200,7 +235,7 @@ pub fn prepare(s: mlx.mlx_stream, d: *const dense.Dense, x: A, suh: A, rows: usi
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     var o: [3]A = undefined;
     try ks.applyConfig(k.prep, cfg, &.{ x, suh }, &o, s);
-    return .{ .xq = o[0], .sx = o[1], .xsum = o[2] };
+    return .{ .xq = o[0], .sx = o[1], .xsum = o[2], .cb = d.shape.dec.codebook };
 }
 
 /// Prepared rows xp half [rows, in] (natural order, text_prep's values) prepared as int8 on `s`: `prepare`'s outputs for
@@ -217,7 +252,7 @@ pub fn preparePrepared(s: mlx.mlx_stream, d: *const dense.Dense, xp: A, rows: us
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     var o: [3]A = undefined;
     try ks.applyConfig(k.prep_p, cfg, &.{xp}, &o, s);
-    return .{ .xq = o[0], .sx = o[1], .xsum = o[2] };
+    return .{ .xq = o[0], .sx = o[1], .xsum = o[2], .cb = d.shape.dec.codebook };
 }
 
 /// wq int8 [out, in] decoded from the trellis on `s`; the caller frees it (a caller over several calls of one linear, the
@@ -235,7 +270,7 @@ pub fn decodeW(s: mlx.mlx_stream, d: *const dense.Dense, trellis: A) !A {
     });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     var o: [1]A = undefined;
-    try ks.applyConfig(k.dequant, cfg, &.{trellis}, &o, s);
+    try ks.applyConfig(if (d.shape.dec.codebook == .mcg) (try kernelsM()).dequant else k.dequant, cfg, &.{trellis}, &o, s);
     return o[0];
 }
 
@@ -243,6 +278,7 @@ pub fn decodeW(s: mlx.mlx_stream, d: *const dense.Dense, trellis: A) !A {
 /// names (1020 `text_gemm`, else `text_gemm_c` at QC2); the caller owns y
 pub fn gemm(s: mlx.mlx_stream, act: Act, wq: A, svh: A, rows: usize, out_dtype: mlx.mlx_dtype) !A {
     const k = try kernels();
+    const mcg = act.cb == .mcg;
     const c2 = config.get().pf_int8_c2;
     const n: u32 = @intCast(mlx.getShape(wq)[0]);
     const tiles_m: u32 = @intCast((rows + bm - 1) / bm);
@@ -252,18 +288,18 @@ pub fn gemm(s: mlx.mlx_stream, act: Act, wq: A, svh: A, rows: usize, out_dtype: 
         .{ .name = "WM", .value = .{ .int = @intCast(wm) } },
         .{ .name = "WN", .value = .{ .int = @intCast(wn) } },
         .{ .name = "OUT_T", .value = .{ .dtype = out_dtype } },
-        .{ .name = "QC2", .value = .{ .int = @intCast(c2) } },
+        if (mcg) .{ .name = "I8F", .value = .{ .int = @intFromBool(config.get().pf_int8_fault) } } else .{ .name = "QC2", .value = .{ .int = @intCast(c2) } },
     };
     const cfg = try ks.buildConfig(.{
         .grid = .{ (n / bn) * (wm * wn * 32), tiles_m, 1 },
         .threadgroup = .{ wm * wn * 32, 1, 1 },
         .out_shapes = &.{&[_]c_int{ @intCast(rows), @intCast(n) }},
         .out_dtypes = &.{out_dtype},
-        .template = tmpl[0..if (c2 == 1020) 5 else 6],
+        .template = tmpl[0..if (c2 == 1020 and !mcg) 5 else 6],
     });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     var o: [1]A = undefined;
-    try ks.applyConfig(if (c2 == 1020) k.gemm else k.gemm_c, cfg, &.{ act.xq, wq, act.sx, act.xsum, svh }, &o, s);
+    try ks.applyConfig(if (mcg) (try kernelsM()).gemm else if (c2 == 1020) k.gemm else k.gemm_c, cfg, &.{ act.xq, wq, act.sx, act.xsum, svh }, &o, s);
     _ = calls.get().*.fetchAdd(1, .monotonic);
     _ = elems.get().*.fetchAdd(@as(u64, rows) * n, .monotonic);
     return o[0];
@@ -273,6 +309,7 @@ pub fn gemm(s: mlx.mlx_stream, act: Act, wq: A, svh: A, rows: usize, out_dtype: 
 /// finish: `text_inner`, or `text_inner_c` at the center `Config.pf_int8_c2` names); the caller owns z
 pub fn gemmInner(s: mlx.mlx_stream, act: Act, wq: A, rows: usize) !A {
     const k = try kernels();
+    const mcg = act.cb == .mcg;
     const c2 = config.get().pf_int8_c2;
     const n: u32 = @intCast(mlx.getShape(wq)[0]);
     const tiles_m: u32 = @intCast((rows + bm - 1) / bm);
@@ -281,18 +318,18 @@ pub fn gemmInner(s: mlx.mlx_stream, act: Act, wq: A, rows: usize) !A {
         .{ .name = "BN", .value = .{ .int = @intCast(bn) } },
         .{ .name = "WM", .value = .{ .int = @intCast(wm) } },
         .{ .name = "WN", .value = .{ .int = @intCast(wn) } },
-        .{ .name = "QC2", .value = .{ .int = @intCast(c2) } },
+        if (mcg) .{ .name = "I8F", .value = .{ .int = @intFromBool(config.get().pf_int8_fault) } } else .{ .name = "QC2", .value = .{ .int = @intCast(c2) } },
     };
     const cfg = try ks.buildConfig(.{
         .grid = .{ (n / bn) * (wm * wn * 32), tiles_m, 1 },
         .threadgroup = .{ wm * wn * 32, 1, 1 },
         .out_shapes = &.{&[_]c_int{ @intCast(rows), @intCast(n) }},
         .out_dtypes = &.{.float16},
-        .template = tmpl[0..if (c2 == 1020) 4 else 5],
+        .template = tmpl[0..if (c2 == 1020 and !mcg) 4 else 5],
     });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     var o: [1]A = undefined;
-    try ks.applyConfig(if (c2 == 1020) k.inner else k.inner_c, cfg, &.{ act.xq, wq, act.sx, act.xsum }, &o, s);
+    try ks.applyConfig(if (mcg) (try kernelsM()).inner else if (c2 == 1020) k.inner else k.inner_c, cfg, &.{ act.xq, wq, act.sx, act.xsum }, &o, s);
     _ = calls.get().*.fetchAdd(1, .monotonic);
     _ = elems.get().*.fetchAdd(@as(u64, rows) * n, .monotonic);
     return o[0];
@@ -369,17 +406,18 @@ const inner_said = Global(bool, "trunk_q8_inner_said", false);
 fn innerEngaged(d: *const dense.Dense, rows: usize) void {
     if (inner_said.get().*) return;
     inner_said.get().* = true;
-    std.debug.print("[turboexl3] trunk int8 inner products engaged (Config.pf_trunk_int8_inner; lossy): the host's split-off GEMMs on int8, z for its finish{s}; the first {d} x {d} at {d} rows\n", .{ centerNote(), d.shape.in, d.shape.out, rows });
+    std.debug.print("[turboexl3] trunk int8 inner products engaged (Config.pf_trunk_int8_inner; lossy): the host's split-off GEMMs on int8, z for its finish{s}; the first {d} x {d} at {d} rows\n", .{ centerNote(d), d.shape.in, d.shape.out, rows });
 }
 
 fn engaged(d: *const dense.Dense, rows: usize) void {
     if (said.get().*) return;
     said.get().* = true;
-    std.debug.print("[turboexl3] trunk int8 engaged (Config.pf_trunk_int8; lossy): int8 prepare at one scale a row, int8 decode, int8 GEMM with the finish{s}; the first {d} x {d} at {d} rows\n", .{ centerNote(), d.shape.in, d.shape.out, rows });
+    std.debug.print("[turboexl3] trunk int8 engaged (Config.pf_trunk_int8; lossy): int8 prepare at one scale a row, int8 decode, int8 GEMM with the finish{s}; the first {d} x {d} at {d} rows\n", .{ centerNote(d), d.shape.in, d.shape.out, rows });
 }
 
-/// The engage lines' word on the center: nothing at 510 (today's line), else the center
-fn centerNote() []const u8 {
+/// The engage lines' word on the weights: nothing at MUL1's 510 (today's line), else the center, or MCG's one scale
+fn centerNote(d: *const dense.Dense) []const u8 {
+    if (d.shape.dec.codebook == .mcg) return ", MCG weights at one scale";
     return if (config.get().pf_int8_c2 == 1020) "" else ", weights centered at 509.5";
 }
 

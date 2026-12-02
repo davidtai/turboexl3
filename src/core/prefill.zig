@@ -147,19 +147,31 @@ pub const text_gemm_i8d: [:0]const u8 = sentinel(gemm_i8_1 ++ gemm_i8_sel1 ++ ge
 /// gemm_i8_2 with gemm_i8_epc in its epilogue line's place
 pub const text_gemm_i8c: [:0]const u8 = sentinel(gemm_i8_1 ++ gemm_i8_sel2 ++ gemm_i8_2c);
 pub const text_gemm_i8dc: [:0]const u8 = sentinel(gemm_i8_1 ++ gemm_i8_sel1 ++ gemm_i8_2c);
-const gemm_i8_1 = @embedFile("kernels/prefill/gemm_i8_1.metal");
-const gemm_i8_sel2 = @embedFile("kernels/prefill/gemm_i8_sel2.metal");
-const gemm_i8_sel1 = @embedFile("kernels/prefill/gemm_i8_sel1.metal");
+pub const gemm_i8_1 = @embedFile("kernels/prefill/gemm_i8_1.metal");
+pub const gemm_i8_sel2 = @embedFile("kernels/prefill/gemm_i8_sel2.metal");
+pub const gemm_i8_sel1 = @embedFile("kernels/prefill/gemm_i8_sel1.metal");
 /// gemm_i8_2 cut at its epilogue's store (gemm_i8_2_2: z = 4 A v + (510 A + C) xsum), so the center's variant
 /// (gemm_i8_epc in its place) is a composition
 const gemm_i8_2 = gemm_i8_2_1 ++ gemm_i8_2_2 ++ gemm_i8_2_3;
 const gemm_i8_2c = gemm_i8_2_1 ++ gemm_i8_epc ++ gemm_i8_2_3;
-const gemm_i8_2_1 = @embedFile("kernels/prefill/gemm_i8_2_1.metal");
-const gemm_i8_2_2 = @embedFile("kernels/prefill/gemm_i8_2_2.metal");
-const gemm_i8_2_3 = @embedFile("kernels/prefill/gemm_i8_2_3.metal");
+pub const gemm_i8_2_1 = @embedFile("kernels/prefill/gemm_i8_2_1.metal");
+pub const gemm_i8_2_2 = @embedFile("kernels/prefill/gemm_i8_2_2.metal");
+pub const gemm_i8_2_3 = @embedFile("kernels/prefill/gemm_i8_2_3.metal");
 const gemm_i8_epc = @embedFile("kernels/prefill/gemm_i8_epc.metal");
 /// Its header: the register path's (steel's NAX tiles with MPP, the decoders, `exl3pf_cw`), then the int8 decode
-pub const header_i8: [:0]const u8 = sentinel(steel_nax ++ using_steel ++ decode.header ++ metal_small_helpers ++ @embedFile("kernels/prefill/i8_helpers.metal"));
+pub const header_i8: [:0]const u8 = sentinel(steel_nax ++ using_steel ++ decode.header ++ metal_small_helpers ++ i8_helpers);
+pub const i8_helpers = @embedFile("kernels/prefill/i8_helpers.metal");
+/// The MCG geometries' int8 (Hy4-flash's packs): `header_i8` with i8m_helpers in i8_helpers' place, the same names
+/// (`exl3pf_q8`, `exl3pf_stage_q8`) over an MCG codeword's weight as int8 rint(w 127 / 3.94921875) (int8_mcg.zig pins
+/// it over every codeword), so the GEMM bodies above compile unchanged; each GEMM's epilogue line is gemm_i8_epm (one
+/// scale, no offset: the codebook is symmetric) in gemm_i8_2_2's place. The engine's I8F template (`Options.int8_fault`,
+/// 0 served) plants the red checks' fault.
+pub const header_i8m: [:0]const u8 = sentinel(steel_nax ++ using_steel ++ decode.header ++ metal_small_helpers ++ i8m_helpers);
+pub const i8m_helpers = @embedFile("kernels/prefill/i8m_helpers.metal");
+pub const text_gemm_i8m: [:0]const u8 = sentinel(gemm_i8_1 ++ gemm_i8_sel2 ++ gemm_i8_2m);
+pub const text_gemm_i8dm: [:0]const u8 = sentinel(gemm_i8_1 ++ gemm_i8_sel1 ++ gemm_i8_2m);
+const gemm_i8_2m = gemm_i8_2_1 ++ gemm_i8_epm ++ gemm_i8_2_3;
+pub const gemm_i8_epm = @embedFile("kernels/prefill/gemm_i8_epm.metal");
 
 /// gate|up finish, SwiGLU and the down input, per (128-block of inter, sorted position): xd half [S, INTER] (ALAY: in
 /// `text_prep`'s A layout).
@@ -173,8 +185,8 @@ const mid_4 = @embedFile("kernels/prefill/mid_4.metal");
 const mid_swiglu = @embedFile("kernels/prefill/mid_swiglu.metal");
 /// mid_5 cut after its H128 (mid_5_1: the down input's f16 values; mid_5_2: their store and block sums), so int8's mid is
 /// a composition (`text_mid_t128_i8`)
-const mid_5 = mid_5_1 ++ mid_5_2;
-const mid_5_1 = @embedFile("kernels/prefill/mid_5_1.metal");
+pub const mid_5 = mid_5_1 ++ mid_5_2;
+pub const mid_5_1 = @embedFile("kernels/prefill/mid_5_1.metal");
 const mid_5_2 = @embedFile("kernels/prefill/mid_5_2.metal");
 /// `Options.int8`'s mid: `text_mid_t128` (and its clamped `text_mid_t128c`) to the down input's f16 values (mid_5_1), then
 /// mid_i8 (1: a scale each 128-block) or mid_i8t (2: one scale a row, one threadgroup a row) in its store's place. Outputs
@@ -183,8 +195,12 @@ pub const text_mid_t128_i8: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mi
 pub const text_mid_t128_i8c: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_clamp ++ mid_5_1 ++ mid_i8);
 pub const text_mid_t128_i8t: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu ++ mid_5_1 ++ mid_i8t);
 pub const text_mid_t128_i8tc: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_clamp ++ mid_5_1 ++ mid_i8t);
-const mid_i8 = @embedFile("kernels/prefill/mid_i8.metal");
-const mid_i8t = @embedFile("kernels/prefill/mid_i8t.metal");
+pub const mid_i8 = @embedFile("kernels/prefill/mid_i8.metal");
+pub const mid_i8t = @embedFile("kernels/prefill/mid_i8t.metal");
+/// int8's mids at the clamp after the SiLU (`Geometry.clamp` `silu_out`: Hy4-flash's routed SwiGLU, `text_mid_t128co`'s
+/// clamp line), each scheme's
+pub const text_mid_t128_i8co: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_clamp_out ++ mid_5_1 ++ mid_i8);
+pub const text_mid_t128_i8tco: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_clamp_out ++ mid_5_1 ++ mid_i8t);
 
 /// The clamped SwiGLU (`Geometry.limit`, the template int LIMIT; `root.moeClamped`): each mid with its SwiGLU line replaced
 /// by the clamp (the gate clamped from above at LIMIT and up to [-LIMIT, LIMIT], then the mid's SwiGLU on them), every
@@ -196,10 +212,16 @@ pub const text_mid_vc = mid_v_1 ++ mid_swiglu_clamp ++ mid_v_2;
 pub const text_mid_t128c: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_clamp ++ mid_5);
 /// Ling-3.1's clamp (`Geometry.clamp` `silu_out`): each mid with its SwiGLU line replaced by `mid_swiglu_clamp_out` (the
 /// SiLU's output clamped from above at LIMIT and the up to [-LIMIT, LIMIT]), every other statement the mid's.
-const mid_swiglu_clamp_out = @embedFile("kernels/prefill/mid_swiglu_clamp_out.metal");
+pub const mid_swiglu_clamp_out = @embedFile("kernels/prefill/mid_swiglu_clamp_out.metal");
 pub const text_midco = mid_1 ++ mid_2 ++ mid_3 ++ mid_4 ++ mid_swiglu_clamp_out ++ mid_5;
 pub const text_mid_vco = mid_v_1 ++ mid_swiglu_clamp_out ++ mid_v_2;
 pub const text_mid_t128co: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_clamp_out ++ mid_5);
+/// Inkling 2's softcapped SwiGLU (`Geometry.clamp` `softcap`, LIMIT the packed caps, `format.softcapLimit`): each mid with
+/// its SwiGLU line replaced by `mid_swiglu_softcap`, every other statement the mid's.
+const mid_swiglu_softcap = @embedFile("kernels/prefill/mid_swiglu_softcap.metal");
+pub const text_midcs = mid_1 ++ mid_2 ++ mid_3 ++ mid_4 ++ mid_swiglu_softcap ++ mid_5;
+pub const text_mid_vcs = mid_v_1 ++ mid_swiglu_softcap ++ mid_v_2;
+pub const text_mid_t128cs: [:0]const u8 = sentinel(mid_1 ++ mid_t128_pick ++ mid_2 ++ mid_t128_loads ++ mid_4 ++ mid_swiglu_softcap ++ mid_5);
 
 /// The down finish and the slot reduce, per (128-block of hidden, row): y OUT_T [R, HID] = sum over the row's slots in slot
 /// order of score * f16(H128(zd[inv[slot]]) * 2^-3.5 * svh_e).
@@ -337,7 +359,14 @@ const gemm_small_3_2 = @embedFile("kernels/prefill/gemm_small_3_2.metal");
 /// from two rows in that slot order (`exl3pf_afrag2`: both 16-deep halves of a 32-deep step; `exl3pf_afrag4`: one slice),
 /// B^T from one trellis tile decoded with the permuted lane plan; the first-fragment-row MMA (`exl3pf_mma_top`, H16); and the
 /// codeword reader both GEMM bodies decode through (`exl3pf_cw`).
-const metal_small_helpers = @embedFile("kernels/prefill/small_helpers.metal");
+const metal_small_helpers = small_helpers_1 ++ small_helpers_2;
+/// `metal_small_helpers` cut after its deferred MUL1 map and weight (`small_helpers_1`: `exl3pf_affine`, `exl3pf_w`), the
+/// piece `Options.t1s`'s variant replaces (`small_helpers_t1s`)
+const small_helpers_1 = @embedFile("kernels/prefill/small_helpers_1.metal");
+const small_helpers_2 = @embedFile("kernels/prefill/small_helpers_2.metal");
+/// `header_nax` with `Options.t1s`'s deferred map and weight (`small_helpers_t1s`, read under the EXL3_PF_T1S its variant
+/// defines ahead of it) in `small_helpers_1`'s place
+const header_nax_t1s = steel_nax ++ using_steel ++ decode.header ++ @embedFile("kernels/prefill/small_helpers_t1s.metal") ++ small_helpers_2 ++ metal_gemm_helpers;
 
 /// The NAX lane L's trellis lane for the register path: L' = (b4, b2, b1, b3, b0).
 pub fn smallLanePlan(l: u32) u32 {
@@ -543,7 +572,8 @@ pub const Geometry = struct {
     /// variant (`text_midc`, `text_mid_vc`, `text_mid_t128c`) with LIMIT = limit; nothing else changes
     limit: u32 = 0,
     /// where a clamped geometry clamps (`format.ClampAt`): `gate_in` the clamped mids above, `silu_out` Ling-3.1's
-    /// (`text_midco`, `text_mid_vco`, `text_mid_t128co`); an unclamped geometry ignores it
+    /// (`text_midco`, `text_mid_vco`, `text_mid_t128co`), `softcap` Inkling 2's (`text_midcs`, `text_mid_vcs`,
+    /// `text_mid_t128cs`, `limit` the packed caps); an unclamped geometry ignores it
     clamp: format.ClampAt = .gate_in,
 
     pub fn admitted(g: Geometry) bool {
@@ -668,14 +698,37 @@ pub const Options = struct {
     /// `t128_zfit`
     size_class: bool = false,
     /// the gate|up and down GEMMs on int8 (the notes above `text_prep_i8`; lossy): 1 each activation 128-block at its own
-    /// scale, 2 one scale a row (per token). Needs `t128`, the deferred MUL1 map and the mixed outputs at their sorted
-    /// positions (no `t128_zfit`); 2 also needs a row of hidden and inter in one threadgroup (at most 32 blocks each)
+    /// scale, 2 one scale a row (per token). Needs `t128` and the mixed outputs at their sorted positions (no
+    /// `t128_zfit`); on MUL1 the deferred map (`Prefill.init`), on MCG its own GEMMs (`header_i8m`); 2 also needs a row of
+    /// hidden and inter in one threadgroup (at most 32 blocks each)
     int8: u8 = 0,
+    /// The red checks' planted fault in the MCG int8 GEMMs (tests only; outputs wrong): the epilogue rebuilds at a
+    /// scale 127 / 120 off (the I8F template, `gemm_i8_epm.metal`). Needs `int8`
+    int8_fault: bool = false,
     /// the int8 GEMMs' rebuild center, doubled (the notes above `text_prep_i8`): 1020 (510, `text_gemm_i8` and
     /// `text_gemm_i8d`) or 1019 (509.5, their `_c` variants at QC2 1019)
     int8_c2: u16 = 1020,
+    /// The routed GEMMs' occupancy variant (`EXL3_PF_OCC` in their header, kernels/prefill/gemm_helpers.metal; 0 the served
+    /// kernels): 1, the shared-decode body's and the register path's trellis words and A rows by 32-bit element offsets
+    /// from the call's bases in place of 64-bit pointer math. The same loads into the same fragment slots, the same decodes
+    /// and MMAs in the same order: identical outputs. Needs `t128` (its four GEMM launches take it) without `t128_zfit`
+    occ: u8 = 0,
+    /// The red checks' planted fault in `occ`'s variant (tests only; outputs wrong): the register path's last K step left
+    /// out, and the shared-decode body's trellis words read in swapped pairs
+    occ_fault: bool = false,
+    /// The routed GEMMs' MUL1 byte sums from their subnormal pair sums (`EXL3_PF_T1S` in their header,
+    /// kernels/prefill/small_helpers_t1s.metal; 0 the served kernels): 1, t 2^-10 into the matrix units and the epilogue's A
+    /// times 2^10; 2, t 2^-24 and A times 2^24; 3, the red checks' planted fault (1 with t + 1 at odd codewords; outputs
+    /// wrong). Every product and f32 sum is the served one times a power of two: identical outputs (1, 2). The 128-row
+    /// tiles' four GEMM launches take it: needs `t128` and the deferred map, without `t128_zfit`, int8 or the fused finish
+    t1s: u8 = 0,
 
     pub const Small = enum { off, all, mixed };
+
+    /// `EXL3_PF_OCC`'s value: `occ`, plus 4 for `occ_fault`
+    pub fn occCode(o: Options) u8 {
+        return o.occ | (if (o.occ_fault) @as(u8, 4) else 0);
+    }
 
     pub fn valid(o: Options) bool {
         if (o.small == .mixed and o.wsp != 0) return false;
@@ -705,9 +758,11 @@ pub const Options = struct {
         if (o.t128_zfit and !o.t128) return false;
         // the size classes: the 128-row tiles' arrays at the sorted positions
         if (o.size_class and (!o.t128 or o.t128_zfit)) return false;
-        // int8: the 128-row tiles' route and launches, the deferred map, outputs at the sorted positions
-        if (o.int8 > 2 or (o.int8 != 0 and (!o.t128 or !o.defer_affine or o.t128_zfit))) return false;
+        // int8: the 128-row tiles' route and launches, outputs at the sorted positions (MUL1's deferred map: `Prefill.init`)
+        if (o.int8 > 2 or (o.int8 != 0 and (!o.t128 or o.t128_zfit)) or (o.int8_fault and o.int8 == 0)) return false;
         if (o.int8_c2 != 1020 and o.int8_c2 != 1019) return false;
+        if (o.occ > 1 or (o.occ != 0 and (!o.t128 or o.t128_zfit)) or (o.occ_fault and o.occ == 0)) return false;
+        if (o.t1s > 3 or (o.t1s != 0 and (!o.t128 or !o.defer_affine or o.t128_zfit or o.int8 != 0 or o.dfin))) return false;
         // the fused finish runs its own down launch over the 128-row tiles' tables at their sorted positions: none of the
         // other 128-row tile options (their 128-deep stages, the compact mixed outputs, the size classes, int8) beside it
         if (o.dfin and (o.t128_bk128 or o.t128_zfit or o.size_class or o.int8 != 0)) return false;
@@ -887,6 +942,38 @@ pub fn t128Tables(a: std.mem.Allocator, counts: []const u32, bm: u32, cut: u8, t
     return t;
 }
 
+/// `header_nax` with `Options.occ`'s variant defined (`EXL3_PF_OCC`, read by the GEMM helpers and both bodies; bit 4 the
+/// red checks' planted fault, `Options.occ_fault`) and `Options.t1s`'s (`EXL3_PF_T1S` ahead of `header_nax_t1s`); both 0 is
+/// `header_nax` itself (the served kernels' text).
+fn headerNaxOcc(code: u8, t1s: u8) [:0]const u8 {
+    return switch (code) {
+        inline 0, 1, 5 => |c| switch (t1s) {
+            inline 1, 2, 3 => |v| comptime sentinel((if (c == 0) "" else @embedFile(std.fmt.comptimePrint("kernels/prefill/def_occ_{d}.metal", .{c}))) ++
+                @embedFile(std.fmt.comptimePrint("kernels/prefill/def_t1s_{d}.metal", .{v})) ++ header_nax_t1s),
+            else => if (c == 0) header_nax else comptime sentinel(std.fmt.comptimePrint("#define EXL3_PF_OCC {d}\n", .{c}) ++ header_nax),
+        },
+        else => header_nax,
+    };
+}
+/// The 128-row tiles' four GEMM kernels' names by `Options.occCode` and `Options.t1s` (a variant's text is its own kernel)
+fn t128GemmNames(code: u8, t1s: u8) [4][*:0]const u8 {
+    return switch (code) {
+        inline 0, 1, 5 => |c| switch (t1s) {
+            inline 0, 1, 2, 3 => |v| comptime blk: {
+                const sfx = (if (c == 0) "" else std.fmt.comptimePrint("_o{d}", .{c})) ++ (if (v == 0) "" else std.fmt.comptimePrint("_s{d}", .{v}));
+                break :blk .{
+                    "turboexl3_pf_t128_gum" ++ sfx,
+                    "turboexl3_pf_t128_gut" ++ sfx,
+                    "turboexl3_pf_t128_dnm" ++ sfx,
+                    "turboexl3_pf_t128_dnt" ++ sfx,
+                };
+            },
+            else => .{ "turboexl3_pf_t128_gum", "turboexl3_pf_t128_gut", "turboexl3_pf_t128_dnm", "turboexl3_pf_t128_dnt" },
+        },
+        else => .{ "turboexl3_pf_t128_gum", "turboexl3_pf_t128_gut", "turboexl3_pf_t128_dnm", "turboexl3_pf_t128_dnt" },
+    };
+}
+
 /// The 128-row tiles' kernels (`Options.t128`): the route, both GEMMs' launches (over the remainder table: the mixed launch;
 /// over the 128-row tiles: the shared-decode body at bm 128; the mixed chain's texts, header, inputs and outputs), and mid
 /// and finish taking each row from the launch that computed it (mid's clamped variant where the geometry clamps).
@@ -911,19 +998,23 @@ pub const T128Kernels = struct {
         fin: mlx.mlx_fast_metal_kernel,
     };
 
-    fn init(limit: u32, clamp: format.ClampAt, zfit: bool) !T128Kernels {
+    fn init(limit: u32, clamp: format.ClampAt, zfit: bool, occ: u8, t1s: u8) !T128Kernels {
+        const hn = headerNaxOcc(occ, t1s);
+        const nm = t128GemmNames(occ, t1s);
         var k: T128Kernels = .{
             .route = ks.newKernel("turboexl3_pf_t128_route", &froute_in, &froute_t128_out, text_froute_t128, header_small, true) orelse return error.KernelCreateFailed,
-            .gu_mixed = ks.newKernel("turboexl3_pf_t128_gum", &gemm2_in, &gemm2_out, gemm2m_text, header_nax, true) orelse return error.KernelCreateFailed,
-            .gu_t128 = ks.newKernel("turboexl3_pf_t128_gut", &gemm2_in, &gemm2_out, gemm2_text, header_nax, true) orelse return error.KernelCreateFailed,
-            .dn_mixed = ks.newKernel("turboexl3_pf_t128_dnm", &gemm1_in, &gemm1_out, gemm1m_text, header_nax, true) orelse return error.KernelCreateFailed,
-            .dn_t128 = ks.newKernel("turboexl3_pf_t128_dnt", &gemm1_in, &gemm1_out, gemm1_text, header_nax, true) orelse return error.KernelCreateFailed,
+            .gu_mixed = ks.newKernel(nm[0], &gemm2_in, &gemm2_out, gemm2m_text, hn, true) orelse return error.KernelCreateFailed,
+            .gu_t128 = ks.newKernel(nm[1], &gemm2_in, &gemm2_out, gemm2_text, hn, true) orelse return error.KernelCreateFailed,
+            .dn_mixed = ks.newKernel(nm[2], &gemm1_in, &gemm1_out, gemm1m_text, hn, true) orelse return error.KernelCreateFailed,
+            .dn_t128 = ks.newKernel(nm[3], &gemm1_in, &gemm1_out, gemm1_text, hn, true) orelse return error.KernelCreateFailed,
             .mid = (if (limit == 0)
                 ks.newKernel("turboexl3_pf_t128_mid", &mid_t128_in, &mid_out, text_mid_t128, header_small, true)
             else if (clamp == .gate_in)
                 ks.newKernel("turboexl3_pf_t128_midc", &mid_t128_in, &mid_out, text_mid_t128c, header_small, true)
+            else if (clamp == .silu_out)
+                ks.newKernel("turboexl3_pf_t128_midco", &mid_t128_in, &mid_out, text_mid_t128co, header_small, true)
             else
-                ks.newKernel("turboexl3_pf_t128_midco", &mid_t128_in, &mid_out, text_mid_t128co, header_small, true)) orelse return error.KernelCreateFailed,
+                ks.newKernel("turboexl3_pf_t128_midcs", &mid_t128_in, &mid_out, text_mid_t128cs, header_small, true)) orelse return error.KernelCreateFailed,
             .fin = ks.newKernel("turboexl3_pf_t128_fin", &fin_t128_in, &fin_out, text_finish_t128, header_small, true) orelse return error.KernelCreateFailed,
         };
         if (zfit) k.z = .{
@@ -949,8 +1040,9 @@ pub const T128Kernels = struct {
 
 /// `Options.int8`'s kernels, both scale schemes (an engine's `opts.int8` picks; the timing test moves it): the prepare and
 /// its row-map variant and mid (a scale each 128-block: prep, prep_r, mid; one scale a row: prep_t, prep_tr, mid_t; mid
-/// clamped with `Geometry.limit`), and the gate|up and down GEMMs (both launches: BMR a template; ROWSCALE the scheme's) at
-/// the engine's center (`Options.int8_c2`: 1020 `text_gemm_i8` / `text_gemm_i8d`, else their `_c` variants)
+/// clamped with `Geometry.limit` where `Geometry.clamp` says: the gate's input, or after the SiLU), and the gate|up and
+/// down GEMMs (both launches: BMR a template; ROWSCALE the scheme's): on MUL1 at the engine's center (`Options.int8_c2`:
+/// 1020 `text_gemm_i8` / `text_gemm_i8d`, else their `_c` variants), on MCG `text_gemm_i8m` / `text_gemm_i8dm`
 pub const I8Kernels = struct {
     prep: mlx.mlx_fast_metal_kernel,
     prep_r: mlx.mlx_fast_metal_kernel,
@@ -961,25 +1053,35 @@ pub const I8Kernels = struct {
     gemm: mlx.mlx_fast_metal_kernel,
     gemm_d: mlx.mlx_fast_metal_kernel,
 
-    fn init(limit: u32, c2: u16) !I8Kernels {
+    fn init(limit: u32, clamp: format.ClampAt, c2: u16, cb: format.Codebook) !I8Kernels {
+        const co = limit != 0 and clamp == .silu_out;
+        const mcg = cb == .mcg;
         return .{
             .prep = ks.newKernel("turboexl3_pf_prep_i8", &prep_in, &prep_i8_out, text_prep_i8, header_small, true) orelse return error.KernelCreateFailed,
             .prep_r = ks.newKernel("turboexl3_pf_prep_i8r", &prep_rows_in, &prep_i8_out, text_prep_i8_rows, header_small, true) orelse return error.KernelCreateFailed,
             .mid = (if (limit == 0)
                 ks.newKernel("turboexl3_pf_t128_mid_i8", &mid_t128_in, &mid_i8_out, text_mid_t128_i8, header_small, true)
+            else if (co)
+                ks.newKernel("turboexl3_pf_t128_mid_i8co", &mid_t128_in, &mid_i8_out, text_mid_t128_i8co, header_small, true)
             else
                 ks.newKernel("turboexl3_pf_t128_mid_i8c", &mid_t128_in, &mid_i8_out, text_mid_t128_i8c, header_small, true)) orelse return error.KernelCreateFailed,
             .prep_t = ks.newKernel("turboexl3_pf_prep_i8t", &prep_in, &prep_i8_out, text_prep_i8t, header_small, true) orelse return error.KernelCreateFailed,
             .prep_tr = ks.newKernel("turboexl3_pf_prep_i8tr", &prep_rows_in, &prep_i8_out, text_prep_i8t_rows, header_small, true) orelse return error.KernelCreateFailed,
             .mid_t = (if (limit == 0)
                 ks.newKernel("turboexl3_pf_t128_mid_i8t", &mid_t128_in, &mid_i8_out, text_mid_t128_i8t, header_small, true)
+            else if (co)
+                ks.newKernel("turboexl3_pf_t128_mid_i8tco", &mid_t128_in, &mid_i8_out, text_mid_t128_i8tco, header_small, true)
             else
                 ks.newKernel("turboexl3_pf_t128_mid_i8tc", &mid_t128_in, &mid_i8_out, text_mid_t128_i8tc, header_small, true)) orelse return error.KernelCreateFailed,
-            .gemm = (if (c2 == 1020)
+            .gemm = (if (mcg)
+                ks.newKernel("turboexl3_pf_gemm_i8m", &gemm_i8_in, &gemm2_out, text_gemm_i8m, header_i8m, true)
+            else if (c2 == 1020)
                 ks.newKernel("turboexl3_pf_gemm_i8", &gemm_i8_in, &gemm2_out, text_gemm_i8, header_i8, true)
             else
                 ks.newKernel("turboexl3_pf_gemm_i8c", &gemm_i8_in, &gemm2_out, text_gemm_i8c, header_i8, true)) orelse return error.KernelCreateFailed,
-            .gemm_d = (if (c2 == 1020)
+            .gemm_d = (if (mcg)
+                ks.newKernel("turboexl3_pf_gemm_i8dm", &gemm_i8d_in, &gemm1_out, text_gemm_i8dm, header_i8m, true)
+            else if (c2 == 1020)
                 ks.newKernel("turboexl3_pf_gemm_i8d", &gemm_i8d_in, &gemm1_out, text_gemm_i8d, header_i8, true)
             else
                 ks.newKernel("turboexl3_pf_gemm_i8dc", &gemm_i8d_in, &gemm1_out, text_gemm_i8dc, header_i8, true)) orelse return error.KernelCreateFailed,
@@ -1030,8 +1132,12 @@ pub const Prefill = struct {
             (geo.hidden / BN) % opts.ncb != 0 or (opts.dfin and geo.topk != 1)) return error.BadExl3Shape;
         // `Options.int8` 2: a row of hidden and of inter in one threadgroup (32 threads a 128-block, at most 1024)
         if (opts.int8 == 2 and (geo.hidden / 128 > 32 or geo.inter / 128 > 32)) return error.BadExl3Shape;
-        // the compact mixed outputs' and int8's mids clamp the gate's input only (their clamped texts are gate_in's)
-        if (geo.limit != 0 and geo.clamp != .gate_in and (opts.t128_zfit or opts.int8 != 0)) return error.BadExl3Shape;
+        // int8 on MUL1: the deferred map (its epilogue's 4 A and 510 A + C); on MCG: one center (1020, which it never reads)
+        // and no other codebook's fault
+        if (opts.int8 != 0 and geo.dec.codebook == .mul1 and (!opts.defer_affine or opts.int8_fault)) return error.BadExl3Shape;
+        if (opts.int8 != 0 and geo.dec.codebook == .mcg and opts.int8_c2 != 1020) return error.BadExl3Shape;
+        // the compact mixed outputs' mids clamp the gate's input only; int8's mids at the gate's input or after the SiLU
+        if (geo.limit != 0 and geo.clamp != .gate_in and (opts.t128_zfit or (opts.int8 != 0 and geo.clamp != .silu_out))) return error.BadExl3Shape;
         return .{
             .geo = geo,
             .opts = opts,
@@ -1044,8 +1150,10 @@ pub const Prefill = struct {
                 ks.newKernel("turboexl3_pf_mid", &mid_in, &mid_out, text_mid, header_small, true)
             else if (geo.clamp == .gate_in)
                 ks.newKernel("turboexl3_pf_midc", &mid_in, &mid_out, text_midc, header_small, true)
+            else if (geo.clamp == .silu_out)
+                ks.newKernel("turboexl3_pf_midco", &mid_in, &mid_out, text_midco, header_small, true)
             else
-                ks.newKernel("turboexl3_pf_midco", &mid_in, &mid_out, text_midco, header_small, true)) orelse return error.KernelCreateFailed,
+                ks.newKernel("turboexl3_pf_midcs", &mid_in, &mid_out, text_midcs, header_small, true)) orelse return error.KernelCreateFailed,
             .fin = ks.newKernel("turboexl3_pf_fin", &fin_in, &fin_out, text_finish, header_small, true) orelse return error.KernelCreateFailed,
             .gemm2s = ks.newKernel("turboexl3_pf_gemm2s", &gemm2_in, &gemm2_out, gemm2s_text, header_nax_small, true) orelse return error.KernelCreateFailed,
             .gemm1s = ks.newKernel("turboexl3_pf_gemm1s", &gemm1_in, &gemm1_out, gemm1s_text, header_nax_small, true) orelse return error.KernelCreateFailed,
@@ -1059,12 +1167,14 @@ pub const Prefill = struct {
                 ks.newKernel("turboexl3_pf_mid_v", &mid_in, &mid_out, text_mid_v, header_small, true)
             else if (geo.clamp == .gate_in)
                 ks.newKernel("turboexl3_pf_mid_vc", &mid_in, &mid_out, text_mid_vc, header_small, true)
+            else if (geo.clamp == .silu_out)
+                ks.newKernel("turboexl3_pf_mid_vco", &mid_in, &mid_out, text_mid_vco, header_small, true)
             else
-                ks.newKernel("turboexl3_pf_mid_vco", &mid_in, &mid_out, text_mid_vco, header_small, true)) orelse return error.KernelCreateFailed,
+                ks.newKernel("turboexl3_pf_mid_vcs", &mid_in, &mid_out, text_mid_vcs, header_small, true)) orelse return error.KernelCreateFailed,
             .fin_v = ks.newKernel("turboexl3_pf_fin_v", &fin_in, &fin_out, text_finish_v, header_small, true) orelse return error.KernelCreateFailed,
-            .t128_k = if (!opts.t128) null else try T128Kernels.init(geo.limit, geo.clamp, opts.t128_zfit),
+            .t128_k = if (!opts.t128) null else try T128Kernels.init(geo.limit, geo.clamp, opts.t128_zfit, opts.occCode(), opts.t1s),
             .dfin_k = if (!opts.dfin) null else ks.newKernel("turboexl3_pf_dfin", &dfin_in, &dfin_out, text_dfin, header_nax_dfin, true) orelse return error.KernelCreateFailed,
-            .i8_k = if (opts.int8 == 0) null else try I8Kernels.init(geo.limit, opts.int8_c2),
+            .i8_k = if (opts.int8 == 0) null else try I8Kernels.init(geo.limit, geo.clamp, opts.int8_c2, geo.dec.codebook),
         };
     }
 
@@ -1580,7 +1690,7 @@ pub const Prefill = struct {
 
     /// An int8 GEMM launch of `tgs` threadgroups of 2 bm / 32 simdgroups over `nops` ops of K `kd` and N `nd`; the template
     /// arguments live in the caller's `tmpl` (the launch only points at them): QC2 (`Options.int8_c2`) after the eight
-    /// where the engine's GEMMs are the center's `_c` variants
+    /// where the engine's GEMMs are the center's `_c` variants, I8F (`Options.int8_fault`) on an MCG geometry
     fn i8Cfg(self: *const Prefill, tmpl: *[9]ks.TemplateArg, tgs: u32, bm: u32, kd: u32, nd: u32, nops: u32, shapes: []const []const c_int, dtypes: []const mlx.mlx_dtype) ks.Launch {
         const t = self.decTempl();
         tmpl.* = .{
@@ -1592,9 +1702,12 @@ pub const Prefill = struct {
             .{ .name = "NOPS", .value = .{ .int = @intCast(nops) } },
             .{ .name = "INTR", .value = .{ .int = @intFromBool(self.opts.intr) } },
             .{ .name = "ROWSCALE", .value = .{ .int = @intFromBool(self.opts.int8 == 2) } },
-            .{ .name = "QC2", .value = .{ .int = @intCast(self.opts.int8_c2) } },
+            if (self.geo.dec.codebook == .mcg)
+                .{ .name = "I8F", .value = .{ .int = @intFromBool(self.opts.int8_fault) } }
+            else
+                .{ .name = "QC2", .value = .{ .int = @intCast(self.opts.int8_c2) } },
         };
-        const n: usize = if (self.opts.int8_c2 == 1020) 8 else 9;
+        const n: usize = if (self.geo.dec.codebook == .mcg or self.opts.int8_c2 != 1020) 9 else 8;
         return .{ .grid = .{ tgs * 2 * bm, 1, 1 }, .threadgroup = .{ 2 * bm, 1, 1 }, .out_shapes = shapes, .out_dtypes = dtypes, .template = tmpl[0..n] };
     }
 
@@ -2219,6 +2332,19 @@ test "turboexl3 prefill 128-row tiles metal sources: the route, both GEMMs' laun
     printMetal("turboexl3_pf_t128_mid", header_small, pin[9], mid, text_mid_t128);
     const fin = pin[10];
     printMetal("turboexl3_pf_t128_fin", header_small, pin[11], fin, text_finish_t128);
+}
+
+test "turboexl3 prefill occ texts: the GEMM bodies read EXL3_PF_OCC in preprocessor lines only (the register path also compiles under header_nax_small, where it is not defined: turboexl3_dense_rs_gemm)" {
+    const t = std.testing;
+    try t.expect(std.mem.indexOf(u8, header_nax_small, "EXL3_PF_OCC") == null);
+    for ([_][]const u8{ gemm1s_text, gemm2s_text, gemm1_text, gemm2_text, text_dfin }) |txt| {
+        var it = std.mem.splitScalar(u8, txt, '\n');
+        while (it.next()) |line| {
+            if (std.mem.indexOf(u8, line, "EXL3_PF_OCC") == null) continue;
+            const l = std.mem.trimStart(u8, line, " ");
+            try t.expect(std.mem.startsWith(u8, l, "#") or std.mem.startsWith(u8, l, "//"));
+        }
+    }
 }
 
 test "turboexl3 prefill variant texts: the fused down GEMM is gemm1_text with its tile read and its store swapped for the two-table read and the finish's own statements" {

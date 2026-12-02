@@ -156,8 +156,8 @@ pub const Bufs = struct {
     }
 };
 
-fn linearY(g: *G, s: mlx.mlx_stream, x: A, p: root.Proj) !A {
-    const y = try g.adopt(try root.linear(s, x, p.trellis, p.suh, p.svh, .mul1));
+fn linearY(g: *G, s: mlx.mlx_stream, x: A, p: root.Proj, dec: format.Decode) !A {
+    const y = try g.adopt(try root.linear(s, x, p.trellis, p.suh, p.svh, dec));
     try g.evalAll(&.{y});
     return y;
 }
@@ -177,6 +177,13 @@ fn verdict(ok: bool) []const u8 {
 /// - INNER_OFF: the inner switch off (trunk int8 on): linearInnerSplit + linearFinish give the chain's words, no int8 launch.
 /// Returns whether every check passed. The configuration and shapes are restored after.
 pub fn linearBattery(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, label: []const u8, name: []const u8, p: root.Proj, k: u32, n: u32, rows_list: []const u32, pool: []const f32, c2: u16, bufs: Bufs) !bool {
+    return linearBatteryDec(g, a, s, label, name, p, k, n, rows_list, pool, c2, bufs, .mul1, 0.1);
+}
+
+/// `linearBattery` on codebook `dec` with AGREE's error rms bar at `max_rms` (`Agree.ok`'s cosine and finiteness): on MCG
+/// (Hy4-flash) also RED after AGREE: the planted fault (`Config.pf_int8_fault`: the epilogue's scale 127 / 120 off) must
+/// fail AGREE's bar, so the bar tells a wrong rebuild from int8's rounding
+pub fn linearBatteryDec(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, label: []const u8, name: []const u8, p: root.Proj, k: u32, n: u32, rows_list: []const u32, pool: []const f32, c2: u16, bufs: Bufs, dec: format.Decode, max_rms: f64) !bool {
     const sv = save();
     defer restore(sv);
     const one = [1]root.trunk_q8.Shape{.{ .k = k, .n = n }};
@@ -193,12 +200,12 @@ pub fn linearBattery(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, label: []co
 
         // the chain: the switch off, no shape named
         try setTrunk(sv.cfg, false, false, c2, null);
-        const wb = try bitsOf(g, try linearY(g, s, x, p), bufs.want[0..words]);
+        const wb = try bitsOf(g, try linearY(g, s, x, p, dec), bufs.want[0..words]);
 
         // OFF: the switch off with the shape named
         try setTrunk(sv.cfg, false, false, c2, &one);
         var before = int8Calls();
-        const yoff = try linearY(g, s, x, p);
+        const yoff = try linearY(g, s, x, p, dec);
         const off_int8 = int8Calls() != before;
         const od = countDiff(try bitsOf(g, yoff, bufs.got[0..words]), wb, bufs.got[0..words]);
         const off_ok = !off_int8 and od[0] == 0 and od[1] == 0;
@@ -208,16 +215,32 @@ pub fn linearBattery(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, label: []co
         // AGREE: trunk int8 on (its inner products off)
         try setTrunk(sv.cfg, true, false, c2, &one);
         before = int8Calls();
-        const y8 = try linearY(g, s, x, p);
+        const y8 = try linearY(g, s, x, p, dec);
         const on_int8 = int8Calls() != before;
         const rb = try bitsOf(g, y8, bufs.ref8[0..words]);
         const ag = agreeOf(bufs.ref8[0..words], bufs.want[0..words]);
-        const agree_ok = on_int8 and ag.ok();
+        const agree_ok = on_int8 and ag.ok() and ag.rms <= max_rms;
         std.debug.print("{s}_AGREE name={s} k={d} n={d} rows={d} c2={d} int8={} cos={d:.6} rms_ratio={d:.5} nonfinite={d} {s}\n", .{ label, name, k, n, rows, c2, on_int8, ag.cos, ag.rms, ag.nonfinite, verdict(agree_ok) });
         ok_all = ok_all and agree_ok;
 
+        // RED (MCG): the planted fault fails AGREE's bar
+        if (dec.codebook == .mcg) {
+            var cf = sv.cfg;
+            cf.pf_trunk_int8 = true;
+            cf.pf_int8_c2 = c2;
+            cf.pf_int8_fault = true;
+            try root.configure(cf);
+            const yf = try linearY(g, s, x, p, dec);
+            _ = try bitsOf(g, yf, bufs.got[0..words]);
+            const af = agreeOf(bufs.got[0..words], bufs.want[0..words]);
+            const red_ok = !(af.ok() and af.rms <= max_rms);
+            std.debug.print("{s}_RED name={s} k={d} n={d} rows={d} fault=scale_127_120 cos={d:.6} rms_ratio={d:.5} bar={d:.3} {s}\n", .{ label, name, k, n, rows, af.cos, af.rms, max_rms, verdict(red_ok) });
+            ok_all = ok_all and red_ok;
+            try setTrunk(sv.cfg, true, false, c2, &one);
+        }
+
         // SPLIT: the rows in two calls
-        const yab = try g.concat(&.{ try linearY(g, s, xa, p), try linearY(g, s, xb, p) }, 0);
+        const yab = try g.concat(&.{ try linearY(g, s, xa, p, dec), try linearY(g, s, xb, p, dec) }, 0);
         const sd = countDiff(try bitsOf(g, yab, bufs.got[0..words]), rb, bufs.got[0..words]);
         const split_ok = sd[0] == 0 and sd[1] == 0;
         std.debug.print("{s}_SPLIT name={s} k={d} n={d} rows={d} split={d}+{d} differing={d}/{d} nonfinite={d} {s}\n", .{ label, name, k, n, rows, r1, rows - r1, sd[0], words, sd[1], verdict(split_ok) });
@@ -227,35 +250,35 @@ pub fn linearBattery(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, label: []co
         try setTrunk(sv.cfg, true, true, c2, &one);
         const ys = blk: {
             before = int8Calls();
-            const z = try g.adopt(try root.linearInnerSplit(s, s, x, p, .mul1));
-            const y = try g.adopt(try root.linearFinish(s, z, p, .mul1, xd));
+            const z = try g.adopt(try root.linearInnerSplit(s, s, x, p, dec));
+            const y = try g.adopt(try root.linearFinish(s, z, p, dec, xd));
             try g.evalAll(&.{y});
             break :blk .{ y, int8Calls() != before };
         };
         const yp = blk: {
-            const xp = try g.adopt(try root.linearPrep(s, x, p, .mul1));
+            const xp = try g.adopt(try root.linearPrep(s, x, p, dec));
             before = int8Calls();
-            const y = try g.adopt(try root.linearPrepared(s, xp, p, .mul1, xd));
+            const y = try g.adopt(try root.linearPrepared(s, xp, p, dec, xd));
             try g.evalAll(&.{y});
             break :blk .{ y, int8Calls() != before };
         };
-        const W = try g.adopt(try root.linearPiecesBegin(s, p, &[_]usize{ r1, rows - r1 }, xd, .mul1));
+        const W = try g.adopt(try root.linearPiecesBegin(s, p, &[_]usize{ r1, rows - r1 }, xd, dec));
         const w_int8 = mlx.mlx_array_dtype(W) == .int8;
         const ypc = blk: {
             before = int8Calls();
-            const za = try g.adopt(try root.linearPieceInner(s, xa, W, p, .mul1));
-            const zb = try g.adopt(try root.linearPieceInner(s, xb, W, p, .mul1));
-            const y = try g.adopt(try root.linearPiecesFinish(s, &.{ za, zb }, p, .mul1, xd));
+            const za = try g.adopt(try root.linearPieceInner(s, xa, W, p, dec));
+            const zb = try g.adopt(try root.linearPieceInner(s, xb, W, p, dec));
+            const y = try g.adopt(try root.linearPiecesFinish(s, &.{ za, zb }, p, dec, xd));
             try g.evalAll(&.{y});
             break :blk .{ y, int8Calls() != before };
         };
         const ypp = blk: {
-            const xpa = try g.adopt(try root.linearPrep(s, xa, p, .mul1));
-            const xpb = try g.adopt(try root.linearPrep(s, xb, p, .mul1));
+            const xpa = try g.adopt(try root.linearPrep(s, xa, p, dec));
+            const xpb = try g.adopt(try root.linearPrep(s, xb, p, dec));
             before = int8Calls();
-            const za = try g.adopt(try root.linearPiecePrepared(s, xpa, W, p, .mul1, xd));
-            const zb = try g.adopt(try root.linearPiecePrepared(s, xpb, W, p, .mul1, xd));
-            const y = try g.adopt(try root.linearPiecesFinish(s, &.{ za, zb }, p, .mul1, xd));
+            const za = try g.adopt(try root.linearPiecePrepared(s, xpa, W, p, dec, xd));
+            const zb = try g.adopt(try root.linearPiecePrepared(s, xpb, W, p, dec, xd));
+            const y = try g.adopt(try root.linearPiecesFinish(s, &.{ za, zb }, p, dec, xd));
             try g.evalAll(&.{y});
             break :blk .{ y, int8Calls() != before };
         };
@@ -275,8 +298,8 @@ pub fn linearBattery(g: *G, a: std.mem.Allocator, s: mlx.mlx_stream, label: []co
         // INNER_OFF: trunk int8 on, its inner products off: the split-off chain
         try setTrunk(sv.cfg, true, false, c2, &one);
         before = int8Calls();
-        const zo = try g.adopt(try root.linearInnerSplit(s, s, x, p, .mul1));
-        const yo = try g.adopt(try root.linearFinish(s, zo, p, .mul1, xd));
+        const zo = try g.adopt(try root.linearInnerSplit(s, s, x, p, dec));
+        const yo = try g.adopt(try root.linearFinish(s, zo, p, dec, xd));
         try g.evalAll(&.{yo});
         const io_int8 = int8Calls() != before;
         const iod = countDiff(try bitsOf(g, yo, bufs.got[0..words]), wb, bufs.got[0..words]);

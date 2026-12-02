@@ -86,6 +86,10 @@ inline void turboexl3_gemv_members(const device uint* wbase, XP xrow0, XP xrow1,
       }
     }
   }
+#if EXL3_T1V_SCALED
+  // a scaled t route's sums times 2^24 (exact): the served route's sums
+  if (DEF != 0u) for (uint j = 0; j < M; ++j) for (uint t = 0; t < BT; ++t) { a[j][t][0] *= EXL3_T1V_SCALE; a[j][t][1] *= EXL3_T1V_SCALE; }
+#endif
   for (uint j = 0; j < M; ++j) turboexl3_fold<BT>(a[j], red_sg + j * 16u * BT, L);
 }
 // H128 of 128 values held one per thread (tid): 5 shuffle stages in the simdgroup, 2 exchange stages through xch
