@@ -7,6 +7,8 @@
 //! TURBOEXL3_HY4F_PACK line before each and cb=<codebook> in every line. `mcg` (our 2.25 / 2.08bpw packs): the rates
 //! below (routed K1 to K4, the trunk and the head K6). `mul1` (turboderp's sc_2.00bpw pack): its stored rates, routed K2;
 //! the attention, the latent MoE's projections and the shared expert K6; layer 0's dense MLP and the head K4 (`kOf`).
+//! `mul1-250` (sc_2.50bpw 68885ada): routed K2.5 (n 40), the rest as sc_2.00bpw. `mul1-300` (sc_3.00bpw 62e2c722):
+//! routed K3, the attention, the latent MoE's projections and the shared expert K7, layer 0's dense MLP and the head K5.
 //! Under MUL1 the decode GEMVs and the routed GEMMs take the deferred map (the byte sums t, the affine map in the finish).
 //! - routed: 512 experts, hidden = expert width 1536 (the latent MoE between routed_expert_down_proj and
 //!   routed_expert_up_proj), top-16, weights summing to 3.998 (routed_scaling_factor), limit 10 at `silu_out`, the pack's routed K
@@ -103,21 +105,24 @@ const sigma: f32 = 8;
 /// tests always ran (routed K1 to K4, every trunk linear and the head K6). `mul1`: turboderp's sc_2.00bpw pack
 /// (turboderp/Hy4-flash-exl3, its shard headers): routed K2 on every MoE layer; attention q_a, q_b, kv_a, linear_gate,
 /// o_proj, the latent MoE's routed_expert_down / up and the shared expert K6; layer 0's dense MLP and the head K4.
-pub const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, dense_k: u32, head_k: u32 };
+/// `mul1-250` / `mul1-300`: turboderp's sc_2.50bpw / sc_3.00bpw packs at their stored rates (quantization_config.json).
+pub const Pack = struct { name: []const u8, dec: format.Decode, routed_n: []const u32, trunk_k: u32, dense_k: u32, head_k: u32 };
 pub const packs = [_]Pack{
-    .{ .name = "mcg", .dec = .mcg, .routed_n = &.{ 16, 32, 48, 64 }, .dense_k = 6, .head_k = 6 },
-    .{ .name = "mul1", .dec = .mul1, .routed_n = &.{32}, .dense_k = 4, .head_k = 4 },
+    .{ .name = "mcg", .dec = .mcg, .routed_n = &.{ 16, 32, 48, 64 }, .trunk_k = 6, .dense_k = 6, .head_k = 6 },
+    .{ .name = "mul1", .dec = .mul1, .routed_n = &.{32}, .trunk_k = 6, .dense_k = 4, .head_k = 4 },
+    .{ .name = "mul1-250", .dec = .mul1, .routed_n = &.{40}, .trunk_k = 6, .dense_k = 4, .head_k = 4 },
+    .{ .name = "mul1-300", .dec = .mul1, .routed_n = &.{48}, .trunk_k = 7, .dense_k = 5, .head_k = 5 },
 };
 /// The pack a GPU test's body runs at (`eachPack` sets both; the CPU tests read the first pack's)
 pub var pack: *const Pack = &packs[0];
 pub var dec: format.Decode = .mcg;
 
 /// The pack's K for a trunk linear in -> out: layer 0's dense MLP (3072 -> 13824, 13824 -> 3072) at `dense_k`, the head
-/// at `head_k`, every other trunk linear K6
+/// at `head_k`, every other trunk linear at `trunk_k`
 fn kOf(in: u32, out: u32) u32 {
     if (out == 120832) return pack.head_k;
     if ((in == 3072 and out == 13824) or (in == 13824 and out == 3072)) return pack.dense_k;
-    return 6;
+    return pack.trunk_k;
 }
 
 /// The other codebook (a red check: the reference decoded under it must miss)
@@ -125,7 +130,7 @@ pub fn otherDec() format.Decode {
     return .{ .codebook = if (dec.codebook == .mcg) .mul1 else .mcg };
 }
 
-/// A GPU test's body once per pack in `packs` (TURBOEXL3_HY4F_CB narrows: "mcg", "mul1", comma-separated), `pack` and
+/// A GPU test's body once per pack in `packs` (TURBOEXL3_HY4F_CB narrows: "mcg", "mul1", "mul1-250", "mul1-300", comma-separated), `pack` and
 /// `dec` set for it and a TURBOEXL3_HY4F_PACK line before it; every pack runs and the first failure is returned (a skip
 /// returns at once). The first pack's again after.
 pub fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
@@ -146,7 +151,7 @@ pub fn eachPack(comptime body: fn () anyerror!void) anyerror!void {
         pack = p;
         dec = p.dec;
         ran += 1;
-        std.debug.print("TURBOEXL3_HY4F_PACK cb={s} routed_n={any} trunk_K=6 dense_K={d} head_K={d}\n", .{ p.name, p.routed_n, p.dense_k, p.head_k });
+        std.debug.print("TURBOEXL3_HY4F_PACK cb={s} routed_n={any} trunk_K={d} dense_K={d} head_K={d}\n", .{ p.name, p.routed_n, p.trunk_k, p.dense_k, p.head_k });
         body() catch |e| {
             if (e == error.SkipZigTest) return e;
             std.debug.print("TURBOEXL3_HY4F_PACK cb={s} failed: {s}\n", .{ p.name, @errorName(e) });
@@ -205,13 +210,17 @@ test "turboexl3 hy4f: the routed geometry (1536 x 1536, 512 experts, top-16, lim
     }
     try testing.expect(format.limitAdmitted(limit, .silu_out));
     for (packs) |p| {
-        for ([_]u32{ 16, 32, 48, 64 }) |n| {
-            const rate = format.Rate.fromN(n).?;
-            try testing.expect((decode.Geometry{ .hidden = width, .inter = width, .topk = top_k, .rate = rate, .dec = p.dec, .limit = limit, .clamp = .silu_out }).admitted());
-            try testing.expect((prefill.Geometry{ .hidden = width, .inter = width, .topk = top_k, .experts = experts, .rate = rate, .dec = p.dec, .limit = limit, .clamp = .silu_out }).admitted());
-        }
+        // K1 to K4, then the pack's own routed rates (K2.5 for mul1-250)
+        for ([_]u32{ 16, 32, 48, 64 }) |n| try routedAdmitted(p.dec, n);
+        for (p.routed_n) |n| try routedAdmitted(p.dec, n);
         try testing.expectEqual(p.dec.codebook == .mul1, dense.Dense.deferFor(p.dec));
     }
+}
+
+fn routedAdmitted(d: format.Decode, n: u32) !void {
+    const rate = format.Rate.fromN(n).?;
+    try testing.expect((decode.Geometry{ .hidden = width, .inter = width, .topk = top_k, .rate = rate, .dec = d, .limit = limit, .clamp = .silu_out }).admitted());
+    try testing.expect((prefill.Geometry{ .hidden = width, .inter = width, .topk = top_k, .experts = experts, .rate = rate, .dec = d, .limit = limit, .clamp = .silu_out }).admitted());
 }
 
 pub fn rootBank(g: *G, b: *const ref.Bank) !root.Bank {
@@ -775,7 +784,10 @@ fn gpuVerifyRows() anyerror!void {
             for (x) |*v| v.* = bfExact(rnd.floatNorm(f32));
             const xr = try a.dupe(f32, x);
             defer a.free(xr);
-            xr[c.in / 2] = bfExact(xr[c.in / 2] * 1.5 + 0.25);
+            // the red check's changed input: x * 1.5 + 0.25, or x + 1 where x is that map's fixed point -0.5
+            const x_was = xr[c.in / 2];
+            xr[c.in / 2] = bfExact(x_was * 1.5 + 0.25);
+            if (xr[c.in / 2] == x_was) xr[c.in / 2] = bfExact(x_was + 1.0);
             const got = try a.alloc(f32, 4 * rows * c.out);
             defer a.free(got);
             const n = rows * c.out;
@@ -799,7 +811,7 @@ fn gpuVerifyRows() anyerror!void {
                 }
                 // the MMA GEMV is reorder-class: its words against the chain's are counted, not held
                 const ok = d_t2 == 0 and d_red > 0;
-                std.debug.print("TURBOEXL3_HY4F_VERIFY_ROWS cb={s} {s} in={d} out={d} K={d} rows={d} x={s} chainbt2_vs_chain={d}/{d} red_changed_input={d}/{d} mma_vs_chain={d}/{d} {s}\n", .{ pack.name, c.name, c.in, c.out, k, rows, @tagName(dt), d_t2, n, d_red, n, d_mma, n, if (ok) "PASS" else "FAIL" });
+                std.debug.print("TURBOEXL3_HY4F_VERIFY_ROWS cb={s} {s} in={d} out={d} K={d} rows={d} x={s} chainbt2_vs_chain={d}/{d} red_changed_input={d}/{d} (x[{d}] {d} -> {d}) mma_vs_chain={d}/{d} {s}\n", .{ pack.name, c.name, c.in, c.out, k, rows, @tagName(dt), d_t2, n, d_red, n, c.in / 2, x_was, xr[c.in / 2], d_mma, n, if (ok) "PASS" else "FAIL" });
                 failed += @intFromBool(!ok);
                 // the float64 bar on the K-slice planes (the verify's 6 rows in f32 also run the planted faults)
                 const red = rows == 6 and dt == .float32;
